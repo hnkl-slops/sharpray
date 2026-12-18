@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use iced_core::alignment::Horizontal;
+use iced_core::text::Wrapping;
 use iced_core::{Alignment, Background, Border, Color, Element, Length, Theme};
 use iced_wgpu::Renderer;
 use iced_widget::{
@@ -23,8 +24,8 @@ use crate::i18n::{Locale, UiNotice};
 pub type UiElement<'a> = Element<'a, Message, Theme, Renderer>;
 
 /// Top-left safe zone where clicks interact with the overlay bar instead of forwarding to the host.
-pub const HUD_SAFE_RECT_WIDTH: f32 = 740.0;
-pub const HUD_SAFE_RECT_HEIGHT: f32 = 76.0;
+pub const HUD_SAFE_RECT_WIDTH: f32 = 860.0;
+pub const HUD_SAFE_RECT_HEIGHT: f32 = 72.0;
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -122,7 +123,7 @@ impl AppUiState {
 
         if !stream.overlay_visible {
             return container(
-                button(text(tr.hud_menu_chip()).size(12))
+                button(text(tr.hud_menu_chip()).size(12).wrapping(Wrapping::None))
                     .on_press(Message::ToggleOverlayHud)
                     .padding([5, 10])
                     .style(ghost_overlay_button),
@@ -134,52 +135,80 @@ impl AppUiState {
         }
 
         let player_tag = tr.player_number(stream.assigned_player_slot);
-        let stats_text = if stream.telemetry.frames_received > 0 {
-            format!(
+        let mut items = row![
+            text(&stream.host_name)
+                .size(14)
+                .color(TEXT_PRIMARY)
+                .wrapping(Wrapping::None),
+            container(
+                text(player_tag)
+                    .size(11)
+                    .color(SUCCESS_TEXT)
+                    .wrapping(Wrapping::None),
+            )
+            .padding([2, 7])
+            .style(badge_container_style),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+
+        if stream.telemetry.frames_received > 0 {
+            let stats = format!(
                 "{:.0} fps · {:.0} ms",
                 stream.telemetry.video_fps, stream.telemetry.rtt_ms
-            )
-        } else {
-            String::new()
-        };
+            );
+            items = items.push(
+                text(stats)
+                    .size(12)
+                    .color(TEXT_SECONDARY)
+                    .wrapping(Wrapping::None),
+            );
+        }
 
-        let bar = container(
-            row![
-                text(&stream.host_name).size(14).color(TEXT_PRIMARY),
-                container(text(player_tag).size(11).color(SUCCESS_TEXT))
-                    .padding([2, 7])
-                    .style(badge_container_style),
-                text(stats_text).size(12).color(TEXT_SECONDARY),
-                space::horizontal(),
+        items = items
+            .push(
                 toggler(stream.send_mouse_keyboard)
                     .label(tr.hud_mouse_key_label())
                     .on_toggle(Message::SetClientSendMouseKeyboard)
-                    .size(16.0)
-                    .text_size(12.0),
-                button(text(tr.hud_close_button()).size(12))
-                    .on_press(Message::ToggleOverlayHud)
-                    .padding([5, 10])
-                    .style(secondary_button),
-                button(text(tr.hud_leave_button()).size(12))
-                    .on_press(Message::DisconnectStream)
-                    .padding([5, 12])
-                    .style(danger_button),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-        )
-        .padding([10, 14])
-        .max_width(720)
-        .style(|_theme| container::Style {
-            background: Some(Background::Color(Color::from_rgba(0.08, 0.09, 0.12, 0.88))),
-            border: Border {
-                color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
-                width: 1.0,
-                radius: 10.0.into(),
-            },
-            text_color: Some(TEXT_PRIMARY),
-            ..Default::default()
-        });
+                    .size(18.0)
+                    .text_size(12.0)
+                    .text_wrapping(Wrapping::None)
+                    .style(switch_toggler_style),
+            )
+            .push(
+                button(
+                    text(tr.hud_close_button())
+                        .size(12)
+                        .wrapping(Wrapping::None),
+                )
+                .on_press(Message::ToggleOverlayHud)
+                .padding([6, 12])
+                .style(secondary_button),
+            )
+            .push(
+                button(
+                    text(tr.hud_leave_button())
+                        .size(12)
+                        .wrapping(Wrapping::None),
+                )
+                .on_press(Message::DisconnectStream)
+                .padding([6, 14])
+                .style(danger_button),
+            );
+
+        let bar = container(items)
+            .padding([9, 14])
+            .width(Length::Shrink)
+            .style(|_theme| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.08, 0.09, 0.12, 0.90))),
+                border: Border {
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+                    width: 1.0,
+                    radius: 10.0.into(),
+                },
+                text_color: Some(TEXT_PRIMARY),
+                ..Default::default()
+            });
 
         container(bar)
             .padding(14)
@@ -210,7 +239,7 @@ impl AppUiState {
             let mut list = column![].spacing(8);
             for host in self.discovered_hosts.values() {
                 let addr_opt = host.preferred_socket_addr();
-                let mut join_btn = button(text(tr.join_button()).size(13))
+                let mut join_btn = button(text(tr.join_button()).size(13).wrapping(Wrapping::None))
                     .padding([7, 16])
                     .style(primary_button);
                 if let Some(addr) = addr_opt {
@@ -256,7 +285,7 @@ impl AppUiState {
                             .on_submit(Message::ConnectManual)
                             .padding([8, 10])
                             .size(14),
-                        button(text(tr.connect_button()).size(13))
+                        button(text(tr.connect_button()).size(13).wrapping(Wrapping::None),)
                             .on_press(Message::ConnectManual)
                             .padding([8, 16])
                             .style(secondary_button),
@@ -295,7 +324,10 @@ impl AppUiState {
         let mut share_col = column![
             text(tr.share_heading()).size(18).color(TEXT_PRIMARY),
             row![
-                text(tr.quality_label()).size(14).color(TEXT_SECONDARY),
+                text(tr.quality_label())
+                    .size(14)
+                    .color(TEXT_SECONDARY)
+                    .wrapping(Wrapping::None),
                 space::horizontal(),
                 quality_picker,
             ]
@@ -303,8 +335,9 @@ impl AppUiState {
             toggler(self.host_allow_mouse_keyboard)
                 .label(tr.allow_remote_km_label())
                 .on_toggle(Message::SetHostAllowMouseKeyboard)
-                .size(18.0)
-                .text_size(14.0),
+                .size(19.0)
+                .text_size(14.0)
+                .style(switch_toggler_style),
         ]
         .spacing(16);
 
@@ -325,10 +358,14 @@ impl AppUiState {
                             ]
                             .spacing(2),
                             space::horizontal(),
-                            button(text(tr.stop_sharing_button()).size(13))
-                                .on_press(Message::StopHosting)
-                                .padding([8, 16])
-                                .style(danger_button),
+                            button(
+                                text(tr.stop_sharing_button())
+                                    .size(13)
+                                    .wrapping(Wrapping::None),
+                            )
+                            .on_press(Message::StopHosting)
+                            .padding([8, 16])
+                            .style(danger_button),
                         ]
                         .align_y(Alignment::Center),
                     )
@@ -358,7 +395,8 @@ impl AppUiState {
                                 container(
                                     text(tr.player_number(client.player_slot))
                                         .size(12)
-                                        .color(SUCCESS_TEXT),
+                                        .color(SUCCESS_TEXT)
+                                        .wrapping(Wrapping::None),
                                 )
                                 .padding([2, 8])
                                 .style(badge_container_style),
@@ -374,9 +412,13 @@ impl AppUiState {
         } else {
             share_col = share_col.push(space::vertical()).push(
                 button(
-                    container(text(tr.start_sharing_button()).size(15))
-                        .width(Length::Fill)
-                        .align_x(Horizontal::Center),
+                    container(
+                        text(tr.start_sharing_button())
+                            .size(15)
+                            .wrapping(Wrapping::None),
+                    )
+                    .width(Length::Fill)
+                    .align_x(Horizontal::Center),
                 )
                 .on_press(Message::StartHosting)
                 .padding([11, 18])
@@ -415,10 +457,14 @@ impl AppUiState {
         let bottom_bar = row![
             status_item,
             space::horizontal(),
-            button(text(tr.switch_language_label()).size(12))
-                .on_press(Message::ToggleLanguage)
-                .padding([4, 10])
-                .style(ghost_button),
+            button(
+                text(tr.switch_language_label())
+                    .size(12)
+                    .wrapping(Wrapping::None),
+            )
+            .on_press(Message::ToggleLanguage)
+            .padding([4, 10])
+            .style(ghost_button),
         ]
         .align_y(Alignment::Center);
 
@@ -436,8 +482,45 @@ impl AppUiState {
     }
 }
 
+fn switch_toggler_style(_theme: &Theme, status: toggler::Status) -> toggler::Style {
+    let (track_bg, track_border, knob_fg) = match status {
+        toggler::Status::Active { is_toggled: true } => (ACCENT, ACCENT, Color::WHITE),
+        toggler::Status::Hovered { is_toggled: true } => (ACCENT_HOVER, ACCENT_HOVER, Color::WHITE),
+        toggler::Status::Active { is_toggled: false } => (
+            Color::from_rgb(0.24, 0.27, 0.34),
+            Color::from_rgb(0.35, 0.39, 0.48),
+            Color::from_rgb(0.92, 0.94, 0.97),
+        ),
+        toggler::Status::Hovered { is_toggled: false } => (
+            Color::from_rgb(0.30, 0.34, 0.42),
+            Color::from_rgb(0.42, 0.46, 0.56),
+            Color::WHITE,
+        ),
+        toggler::Status::Disabled { is_toggled } => {
+            let bg = if is_toggled {
+                Color::from_rgb(0.20, 0.32, 0.52)
+            } else {
+                Color::from_rgb(0.18, 0.20, 0.25)
+            };
+            (bg, BORDER_SUBTLE, Color::from_rgb(0.60, 0.63, 0.68))
+        }
+    };
+
+    toggler::Style {
+        background: Background::Color(track_bg),
+        background_border_width: 1.0,
+        background_border_color: track_border,
+        foreground: Background::Color(knob_fg),
+        foreground_border_width: 0.0,
+        foreground_border_color: Color::TRANSPARENT,
+        text_color: Some(TEXT_PRIMARY),
+        border_radius: None,
+        padding_ratio: 0.12,
+    }
+}
+
 fn segment_button<'a>(label: &'a str, selected: bool, on_press: Message) -> UiElement<'a> {
-    button(text(label).size(12))
+    button(text(label).size(12).wrapping(Wrapping::None))
         .on_press(on_press)
         .padding([5, 12])
         .style(move |_theme, status| {
