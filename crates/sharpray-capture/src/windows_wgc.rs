@@ -275,12 +275,18 @@ impl WindowsWgcWindowCapturer {
                         if let Ok(mut guard) = tracked_pool_size.lock() {
                             *guard = content_size;
                         }
-                        let _ = pool.Recreate(
-                            &winrt_d3d_device,
-                            DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                            2,
-                            content_size,
-                        );
+                        if let Ok(dxgi_dev) = d3d_device.cast::<IDXGIDevice>()
+                            && let Ok(insp) =
+                                unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_dev) }
+                            && let Ok(winrt_dev) = insp.cast::<IDirect3DDevice>()
+                        {
+                            let _ = pool.Recreate(
+                                &winrt_dev,
+                                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                                2,
+                                content_size,
+                            );
+                        }
                     }
                     Ok(())
                 },
