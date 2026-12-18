@@ -16,6 +16,7 @@ iced_graphics.workspace = true
 iced_runtime.workspace = true
 iced_wgpu.workspace = true
 iced_widget.workspace = true
+sharpray-audio.workspace = true
 sharpray-capture.workspace = true
 sharpray-codec.workspace = true
 sharpray-discovery.workspace = true

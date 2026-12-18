@@ -8,7 +8,8 @@
 
 ## できること
 
-- **ゲーム画面の共有**: LAN 内で画面（720p / 1080p 60fps H.264）を低遅延に配信・視聴できます。
+- **ウィンドウ共有 / 画面全体の共有**: ゲームのウィンドウだけを選んで配信でき、配信を止めずに途中で別のウィンドウへ切り替えることもできます。
+- **ゲーム音声の共有**: 映像と一緒にゲームの音声も配信します（ゲスト側でいつでもミュート可能）。
 - **コントローラーの共有（最大4人）**: 手元の PC に繋いだコントローラーをホスト PC に認識させて、ローカルマルチ対応ゲームを一緒に遊べます。
 - **マウス・キーボードの共有**: 手元のマウスとキーボードでもホスト PC を操作できます（配信中に `F9` キーでいつでも ON/OFF 切替）。
 - **PC の自動検出**: 同じネットワーク内で配信中の PC が一覧に自動で出るので、クリック1つで接続できます（IP アドレス直接入力も可）。
@@ -47,8 +48,8 @@ Ubuntu / Debian 系 Linux の場合のみ、ビルド前に以下のパッケー
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y pkg-config clang libclang-dev libdbus-1-dev libegl-dev \
-  libgbm-dev libpipewire-0.3-dev libudev-dev libx11-dev libxcursor-dev \
+sudo apt-get install -y pkg-config clang libasound2-dev libclang-dev libdbus-1-dev \
+  libegl-dev libgbm-dev libpipewire-0.3-dev libudev-dev libx11-dev libxcursor-dev \
   libxrandr-dev libxi-dev libxcb1-dev libxkbcommon-dev libwayland-dev libvulkan-dev
 ```
 

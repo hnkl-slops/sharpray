@@ -68,6 +68,7 @@ jobs:
           sudo apt-get install -y \
             pkg-config \
             clang \
+            libasound2-dev \
             libclang-dev \
             libdbus-1-dev \
             libegl-dev \
@@ -93,6 +94,33 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+
+      - name: Prefetch OpenH264 headers (avoid transient HTTP/2 git clone failures in build.rs)
+        shell: bash
+        run: |
+          MIRROR_ROOT="${RUNNER_TEMP:-/tmp}"
+          if command -v cygpath >/dev/null 2>&1; then
+            MIRROR_ROOT="$(cygpath -m "${MIRROR_ROOT}")"
+          fi
+          MIRROR_DIR="${MIRROR_ROOT}/openh264-v2.6.0-mirror"
+          ok=0
+          for attempt in 1 2 3 4; do
+            rm -rf "${MIRROR_DIR}"
+            if git -c http.version=HTTP/1.1 clone --depth 1 --branch v2.6.0 https://github.com/cisco/openh264 "${MIRROR_DIR}"; then
+              ok=1
+              break
+            fi
+            sleep $((attempt * 2))
+          done
+          if [[ "${ok}" -ne 1 ]]; then
+            rm -rf "${MIRROR_DIR}" && mkdir -p "${MIRROR_DIR}"
+            curl -fsSL --retry 4 https://codeload.github.com/cisco/openh264/tar.gz/refs/tags/v2.6.0 | tar -xz -C "${MIRROR_DIR}" --strip-components=1
+            git -C "${MIRROR_DIR}" init --quiet -b v2.6.0
+            git -C "${MIRROR_DIR}" -c user.name=ci -c user.email=ci@localhost add .
+            git -C "${MIRROR_DIR}" -c user.name=ci -c user.email=ci@localhost commit --quiet -m "v2.6.0"
+            git -C "${MIRROR_DIR}" tag v2.6.0
+          fi
+          git config --global "url.${MIRROR_DIR}.insteadOf" "https://github.com/cisco/openh264"
 
       - name: Run workspace unit & integration tests
         if: matrix.run_tests

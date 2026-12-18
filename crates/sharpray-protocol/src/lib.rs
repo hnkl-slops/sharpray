@@ -4,7 +4,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Protocol wire version.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
+
+/// Standard low-latency game audio stream format (48 kHz stereo 16-bit PCM in 5 ms datagrams).
+pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
+pub const AUDIO_CHANNELS: u8 = 2;
+pub const AUDIO_CHUNK_FRAMES: usize = 240;
 
 /// Default UDP port for QUIC control streams + unreliable datagrams.
 pub const DEFAULT_QUIC_PORT: u16 = 47990;
@@ -303,6 +308,16 @@ pub struct VideoFragment {
     pub payload: Vec<u8>,
 }
 
+/// Uncompressed low-latency 5ms game audio packet carried inside an unreliable QUIC datagram.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioPacket {
+    pub seq: u32,
+    pub sample_rate: u32,
+    pub channels: u8,
+    /// Interleaved 16-bit signed PCM samples (`[L0, R0, L1, R1, ...]`).
+    pub samples: Vec<i16>,
+}
+
 /// Unreliable real-time datagram multiplexed over a single QUIC connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DatagramPacket {
@@ -310,6 +325,7 @@ pub enum DatagramPacket {
     Rumble(GamepadRumble),
     Video(VideoFragment),
     Pointer(PointerDatagram),
+    Audio(AudioPacket),
 }
 
 const TAG_GAMEPAD: u8 = 0x01;
@@ -318,6 +334,7 @@ const TAG_VIDEO: u8 = 0x03;
 const TAG_POINTER_MOVE: u8 = 0x04;
 const TAG_POINTER_WHEEL: u8 = 0x05;
 const TAG_POINTER_REL: u8 = 0x06;
+const TAG_AUDIO: u8 = 0x07;
 
 impl DatagramPacket {
     /// Fast hand-packed little-endian encoding to avoid allocations/overhead on 250Hz input & video packets.
@@ -385,6 +402,20 @@ impl DatagramPacket {
                 buf.push(TAG_POINTER_WHEEL);
                 buf.extend_from_slice(&delta_x.to_le_bytes());
                 buf.extend_from_slice(&delta_y.to_le_bytes());
+                buf
+            }
+            Self::Audio(a) => {
+                let count = u16::try_from(a.samples.len()).unwrap_or(u16::MAX);
+                let take_len = usize::from(count);
+                let mut buf = Vec::with_capacity(12 + take_len * 2);
+                buf.push(TAG_AUDIO);
+                buf.extend_from_slice(&a.seq.to_le_bytes());
+                buf.extend_from_slice(&a.sample_rate.to_le_bytes());
+                buf.push(a.channels);
+                buf.extend_from_slice(&count.to_le_bytes());
+                for &sample in &a.samples[..take_len] {
+                    buf.extend_from_slice(&sample.to_le_bytes());
+                }
                 buf
             }
         }
@@ -471,6 +502,29 @@ impl DatagramPacket {
                     dy: i16::from_le_bytes(rest[2..4].try_into().unwrap()),
                 }))
             }
+            TAG_AUDIO => {
+                if rest.len() < 11 {
+                    return Err(ProtocolError::PacketTooShort(bytes.len()));
+                }
+                let seq = u32::from_le_bytes(rest[0..4].try_into().unwrap());
+                let sample_rate = u32::from_le_bytes(rest[4..8].try_into().unwrap());
+                let channels = rest[8];
+                let count = usize::from(u16::from_le_bytes(rest[9..11].try_into().unwrap()));
+                let pcm_bytes = &rest[11..];
+                if pcm_bytes.len() < count * 2 {
+                    return Err(ProtocolError::PacketTooShort(bytes.len()));
+                }
+                let mut samples = Vec::with_capacity(count);
+                for &chunk in pcm_bytes[..count * 2].as_chunks::<2>().0 {
+                    samples.push(i16::from_le_bytes(chunk));
+                }
+                Ok(Self::Audio(AudioPacket {
+                    seq,
+                    sample_rate,
+                    channels,
+                    samples,
+                }))
+            }
             other => Err(ProtocolError::UnknownDatagramTag(other)),
         }
     }
@@ -537,5 +591,19 @@ mod tests {
         assert_eq!(len, framed.len() - 4);
         let decoded = ControlMessage::decode_payload(&framed[4..]).expect("decode control");
         assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn audio_datagram_roundtrip() {
+        let samples: Vec<i16> = (0..480).map(|i| (i as i16 - 240) * 64).collect();
+        let pkt = DatagramPacket::Audio(AudioPacket {
+            seq: 77,
+            sample_rate: AUDIO_SAMPLE_RATE,
+            channels: AUDIO_CHANNELS,
+            samples,
+        });
+        let encoded = pkt.encode();
+        assert_eq!(encoded.len(), 12 + 480 * 2);
+        assert_eq!(pkt, DatagramPacket::decode(&encoded).unwrap());
     }
 }

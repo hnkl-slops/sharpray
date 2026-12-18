@@ -1,11 +1,136 @@
-//! Cross-platform OS screen capture powered by `xcap`
-//! (macOS `ScreenCaptureKit`, Windows `DXGI Desktop Duplication`, Linux `PipeWire` / `XCB`)
-//! with fused scaling + RGBA -> Planar YUV420P conversion and synthetic test fallback.
+//! Cross-platform screen & single-window capture for Sharpray:
+//! - macOS: `ScreenCaptureKit` 60fps Display / Desktop-Independent Window video + game audio
+//! - Windows: `Windows.Graphics.Capture` (D3D11) 60fps Display / `HWND` Window video
+//! - Linux: `xcap` (`PipeWire` / `XCB`) Display & X11 Window video
+//!
+//! Includes single-pass aspect-preserving downscaling + RGBA/BGRA -> Planar BT.709 YUV420P conversion.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(target_os = "macos")]
+mod macos_sck;
+#[cfg(target_os = "windows")]
+mod windows_wgc;
 
-use tracing::{info, warn};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex};
+#[cfg(not(target_os = "macos"))]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(not(target_os = "macos"))]
+use tracing::info;
+use tracing::warn;
+use xcap::Window as XcapWindow;
+#[cfg(not(target_os = "macos"))]
 use xcap::{FrameBufferPool, FrameReceiver, Monitor, VideoRecorder};
+
+pub type AudioChunkSender = SyncSender<Vec<i16>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetScreenRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub type SharedTargetRect = Arc<Mutex<Option<TargetScreenRect>>>;
+
+pub fn new_shared_target_rect() -> SharedTargetRect {
+    Arc::new(Mutex::new(None))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CaptureTarget {
+    #[default]
+    PrimaryDisplay,
+    Window {
+        id: u32,
+        label: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareableWindow {
+    pub id: u32,
+    pub app_name: String,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ShareableWindow {
+    pub fn display_label(&self) -> String {
+        let app = self.app_name.trim();
+        let title = self.title.trim();
+        let raw = if app.is_empty() {
+            title.to_string()
+        } else if title.is_empty() || title.eq_ignore_ascii_case(app) {
+            app.to_string()
+        } else if title.contains(app) {
+            title.to_string()
+        } else {
+            format!("{app} — {title}")
+        };
+        truncate_chars(&raw, 48)
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// Enumerates visible application/game windows eligible for window sharing, excluding Sharpray itself.
+pub fn list_shareable_windows() -> Vec<ShareableWindow> {
+    let own_pid = std::process::id();
+    let Ok(windows) = XcapWindow::all() else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for win in windows {
+        if win.pid().ok() == Some(own_pid) {
+            continue;
+        }
+        if win.is_minimized().unwrap_or(false) {
+            continue;
+        }
+        let Ok(id) = win.id() else {
+            continue;
+        };
+        let width = win.width().unwrap_or(0);
+        let height = win.height().unwrap_or(0);
+        if width < 140 || height < 90 {
+            continue;
+        }
+        let app_name = win.app_name().unwrap_or_default().trim().to_string();
+        let title = win.title().unwrap_or_default().trim().to_string();
+        if title.is_empty() && app_name.is_empty() {
+            continue;
+        }
+        if matches!(
+            app_name.as_str(),
+            "Window Server" | "Dock" | "Control Center" | "Notification Center" | "SystemUIServer"
+        ) {
+            continue;
+        }
+
+        out.push(ShareableWindow {
+            id,
+            app_name,
+            title,
+            width,
+            height,
+        });
+    }
+    out
+}
 
 pub fn now_micros() -> u64 {
     SystemTime::now()
@@ -90,23 +215,23 @@ impl CapturePreset {
     }
 }
 
-/// Real OS screen capturer powered by `xcap::VideoRecorder`.
-pub struct NativeScreenCapturer {
+/// Primary monitor recorder powered by `xcap::VideoRecorder` (used on Windows & Linux).
+#[cfg(not(target_os = "macos"))]
+pub struct XcapMonitorCapturer {
     recorder: VideoRecorder,
     receiver: FrameReceiver,
     pool: FrameBufferPool,
     max_width: u32,
     max_height: u32,
-    frame_id: u64,
     last_frame: Option<Yuv420pFrame>,
 }
 
-// SAFETY: `NativeScreenCapturer` owns its `VideoRecorder` and `FrameReceiver`, and is accessed
-// exclusively from the single dedicated capture-encode thread via `&mut self`.
-unsafe impl Send for NativeScreenCapturer {}
+#[cfg(not(target_os = "macos"))]
+unsafe impl Send for XcapMonitorCapturer {}
 
-impl NativeScreenCapturer {
-    pub fn try_new(preset: CapturePreset) -> anyhow::Result<Self> {
+#[cfg(not(target_os = "macos"))]
+impl XcapMonitorCapturer {
+    pub fn try_new(preset: CapturePreset, target_rect: SharedTargetRect) -> anyhow::Result<Self> {
         let monitors = Monitor::all()?;
         let monitor = monitors
             .iter()
@@ -114,29 +239,31 @@ impl NativeScreenCapturer {
             .or_else(|| monitors.first())
             .ok_or_else(|| anyhow::anyhow!("no display monitor found"))?;
 
+        if let Ok(mut g) = target_rect.lock() {
+            *g = None;
+        }
+
         let pool = FrameBufferPool::new(3);
         let (max_width, max_height) = preset.dimensions();
 
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(target_os = "windows")]
         let (recorder, receiver) = {
             use xcap::{OutputSize, VideoRecorderOptions};
-            let opts = VideoRecorderOptions {
-                fps: u32::from(preset.fps()),
-                captures_cursor: true,
-                excludes_own_windows: false,
-                output_size: OutputSize::Logical,
-                channel_capacity: Some(1),
-                buffer_pool: Some(pool.clone()),
-                ..VideoRecorderOptions::default()
-            };
+            let opts = VideoRecorderOptions::default()
+                .fps(u32::from(preset.fps()))
+                .captures_cursor(true)
+                .excludes_own_windows(false)
+                .output_size(OutputSize::Logical)
+                .channel_capacity(1)
+                .buffer_pool(pool.clone());
             monitor.video_recorder_with_options(opts)?
         };
 
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(target_os = "windows"))]
         let (recorder, receiver) = monitor.video_recorder()?;
 
         recorder.start()?;
-        info!("Started native OS screen capturer ({preset:?})");
+        info!("Started native monitor screen capturer ({preset:?})");
 
         Ok(Self {
             recorder,
@@ -144,29 +271,26 @@ impl NativeScreenCapturer {
             pool,
             max_width,
             max_height,
-            frame_id: 0,
             last_frame: None,
         })
     }
 }
 
-impl Drop for NativeScreenCapturer {
+#[cfg(not(target_os = "macos"))]
+impl Drop for XcapMonitorCapturer {
     fn drop(&mut self) {
         let _ = self.recorder.stop();
     }
 }
 
-impl ScreenCapturer for NativeScreenCapturer {
+#[cfg(not(target_os = "macos"))]
+impl ScreenCapturer for XcapMonitorCapturer {
     fn next_frame(&mut self) -> anyhow::Result<Yuv420pFrame> {
-        // Wait briefly for a fresh frame from the compositor; if the desktop is completely static
-        // (ScreenCaptureKit / DXGI suppress duplicate static frames), re-emit the latest frame so
-        // late-joining clients or packet-loss recovery still receive steady frames.
         match self.receiver.recv_timeout(Duration::from_millis(32)) {
             Ok(raw_frame) => {
-                self.frame_id += 1;
                 let ts = now_micros();
                 let yuv = rgba_to_scaled_yuv420p(
-                    self.frame_id,
+                    0,
                     ts,
                     raw_frame.width,
                     raw_frame.height,
@@ -180,8 +304,6 @@ impl ScreenCapturer for NativeScreenCapturer {
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(mut cached) = self.last_frame.clone() {
-                    self.frame_id += 1;
-                    cached.frame_id = self.frame_id;
                     cached.capture_timestamp_us = now_micros();
                     Ok(cached)
                 } else {
@@ -195,23 +317,175 @@ impl ScreenCapturer for NativeScreenCapturer {
     }
 }
 
-/// Opens the native OS screen capturer, falling back gracefully to `SyntheticTestCapturer`
-/// if screen capture permissions or a display server are unavailable (e.g. headless CI).
-pub fn open_best_capturer(preset: CapturePreset) -> Box<dyn ScreenCapturer> {
-    match NativeScreenCapturer::try_new(preset) {
-        Ok(native) => Box::new(native),
+/// X11 single-window capturer powered by `xcap::Window` (used on Linux).
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+struct LinuxXcapWindowCapturer {
+    window: XcapWindow,
+    max_width: u32,
+    max_height: u32,
+    target_rect: SharedTargetRect,
+    last_bounds_poll: std::time::Instant,
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+unsafe impl Send for LinuxXcapWindowCapturer {}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+impl LinuxXcapWindowCapturer {
+    fn try_new(
+        preset: CapturePreset,
+        window_id: u32,
+        label: &str,
+        target_rect: SharedTargetRect,
+    ) -> anyhow::Result<Self> {
+        let windows = XcapWindow::all()?;
+        let window = windows
+            .into_iter()
+            .find(|w| w.id().ok() == Some(window_id))
+            .ok_or_else(|| anyhow::anyhow!("window '{label}' is no longer open"))?;
+
+        if let (Ok(x), Ok(y), Ok(width), Ok(height)) =
+            (window.x(), window.y(), window.width(), window.height())
+            && width >= 2
+            && height >= 2
+            && let Ok(mut g) = target_rect.lock()
+        {
+            *g = Some(TargetScreenRect {
+                x,
+                y,
+                width,
+                height,
+            });
+        }
+
+        let (max_width, max_height) = preset.dimensions();
+        info!("Started Linux X11 window capturer ('{label}', id={window_id}, {preset:?})");
+        Ok(Self {
+            window,
+            max_width,
+            max_height,
+            target_rect,
+            last_bounds_poll: std::time::Instant::now(),
+        })
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+impl ScreenCapturer for LinuxXcapWindowCapturer {
+    fn next_frame(&mut self) -> anyhow::Result<Yuv420pFrame> {
+        if self.last_bounds_poll.elapsed() >= Duration::from_millis(300) {
+            self.last_bounds_poll = std::time::Instant::now();
+            if let (Ok(x), Ok(y), Ok(width), Ok(height)) = (
+                self.window.x(),
+                self.window.y(),
+                self.window.width(),
+                self.window.height(),
+            ) && width >= 2
+                && height >= 2
+                && let Ok(mut g) = self.target_rect.lock()
+            {
+                *g = Some(TargetScreenRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                });
+            }
+        }
+
+        let img = self.window.capture_image()?;
+        let w = img.width();
+        let h = img.height();
+        let raw = img.into_raw();
+        Ok(rgba_to_scaled_yuv420p(
+            0,
+            now_micros(),
+            w,
+            h,
+            &raw,
+            self.max_width,
+            self.max_height,
+        ))
+    }
+}
+
+/// Opens the native OS screen or single-window capturer for `target`, falling back to
+/// `PrimaryDisplay` if a chosen window closed, or `SyntheticTestCapturer` on headless CI.
+pub fn open_capturer_for_target(
+    preset: CapturePreset,
+    target: &CaptureTarget,
+    audio_tx: Option<AudioChunkSender>,
+    audio_enabled: Arc<AtomicBool>,
+    target_rect: SharedTargetRect,
+) -> Box<dyn ScreenCapturer> {
+    let try_target = |tgt: &CaptureTarget| -> anyhow::Result<Box<dyn ScreenCapturer>> {
+        #[cfg(target_os = "macos")]
+        {
+            let cap = macos_sck::MacSckCapturer::try_new(
+                preset,
+                tgt,
+                audio_tx.clone(),
+                audio_enabled.clone(),
+                target_rect.clone(),
+            )?;
+            Ok(Box::new(cap))
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let _ = (&audio_tx, &audio_enabled);
+            match tgt {
+                CaptureTarget::PrimaryDisplay => Ok(Box::new(XcapMonitorCapturer::try_new(
+                    preset,
+                    target_rect.clone(),
+                )?)),
+                CaptureTarget::Window { id, label } => {
+                    Ok(Box::new(windows_wgc::WindowsWgcWindowCapturer::try_new(
+                        preset,
+                        *id,
+                        label,
+                        target_rect.clone(),
+                    )?))
+                }
+            }
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = (&audio_tx, &audio_enabled);
+            match tgt {
+                CaptureTarget::PrimaryDisplay => Ok(Box::new(XcapMonitorCapturer::try_new(
+                    preset,
+                    target_rect.clone(),
+                )?)),
+                CaptureTarget::Window { id, label } => Ok(Box::new(
+                    LinuxXcapWindowCapturer::try_new(preset, *id, label, target_rect.clone())?,
+                )),
+            }
+        }
+    };
+
+    match try_target(target) {
+        Ok(cap) => cap,
         Err(err) => {
+            if !matches!(target, CaptureTarget::PrimaryDisplay) {
+                warn!("Window capture unavailable ({err:#}); falling back to primary screen");
+                if let Ok(cap) = try_target(&CaptureTarget::PrimaryDisplay) {
+                    return cap;
+                }
+            }
             let (w, h) = preset.dimensions();
-            warn!(
-                "Native screen capture unavailable ({err:#}); falling back to synthetic test stream"
-            );
+            if let Ok(mut g) = target_rect.lock() {
+                *g = None;
+            }
+            warn!("Native capture unavailable ({err:#}); falling back to synthetic test stream");
             Box::new(SyntheticTestCapturer::new(w, h))
         }
     }
 }
 
 /// Computes even target `(dst_w, dst_h)` fitting inside `(max_w, max_h)` while preserving aspect ratio.
-fn compute_scaled_even_dimensions(
+pub(crate) fn compute_scaled_even_dimensions(
     src_w: u32,
     src_h: u32,
     max_w: u32,
@@ -227,14 +501,15 @@ fn compute_scaled_even_dimensions(
     (dw, dh)
 }
 
-/// Fast single-pass nearest/box-sampled RGBA -> BT.709 Planar YUV420P converter.
-/// Converts only the target output pixels (`dst_w * dst_h`), avoiding full-4K intermediate buffers.
-pub fn rgba_to_scaled_yuv420p(
+/// Fast single-pass strided RGBA/BGRA -> BT.709 Planar YUV420P converter.
+#[allow(clippy::too_many_arguments)]
+fn packed32_strided_to_scaled_yuv420p<const BGRA: bool>(
     frame_id: u64,
     capture_timestamp_us: u64,
     src_width: u32,
     src_height: u32,
-    rgba: &[u8],
+    row_stride: usize,
+    pixels: &[u8],
     max_width: u32,
     max_height: u32,
 ) -> Yuv420pFrame {
@@ -249,8 +524,12 @@ pub fn rgba_to_scaled_yuv420p(
 
     let src_w = src_width as usize;
     let src_h = src_height as usize;
-    let row_bytes = src_w.saturating_mul(4);
-    if src_w < 2 || src_h < 2 || rgba.len() < src_h.saturating_mul(row_bytes) {
+    let min_row = src_w.saturating_mul(4);
+    let needed_len = src_h
+        .saturating_sub(1)
+        .saturating_mul(row_stride)
+        .saturating_add(min_row);
+    if src_w < 2 || src_h < 2 || row_stride < min_row || pixels.len() < needed_len {
         return Yuv420pFrame {
             frame_id,
             capture_timestamp_us,
@@ -267,14 +546,22 @@ pub fn rgba_to_scaled_yuv420p(
         (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).clamp(16, 235) as u8
     }
 
-    // Precompute source X column offsets to avoid per-pixel division in the inner loop.
+    #[inline(always)]
+    fn unpack_rgb<const IS_BGRA: bool>(p: &[u8]) -> (i32, i32, i32) {
+        if IS_BGRA {
+            (i32::from(p[2]), i32::from(p[1]), i32::from(p[0]))
+        } else {
+            (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]))
+        }
+    }
+
     let x_lut: Vec<usize> = (0..dst_w)
         .map(|dx| ((dx * src_w) / dst_w).min(src_w - 1) * 4)
         .collect();
 
     for y2 in 0..uv_h {
-        let sy0 = (((y2 * 2) * src_h) / dst_h).min(src_h - 1) * row_bytes;
-        let sy1 = (((y2 * 2 + 1) * src_h) / dst_h).min(src_h - 1) * row_bytes;
+        let sy0 = (((y2 * 2) * src_h) / dst_h).min(src_h - 1) * row_stride;
+        let sy1 = (((y2 * 2 + 1) * src_h) / dst_h).min(src_h - 1) * row_stride;
         let dy0 = (y2 * 2) * dst_w;
         let dy1 = (y2 * 2 + 1) * dst_w;
         let duv = y2 * uv_w;
@@ -283,15 +570,10 @@ pub fn rgba_to_scaled_yuv420p(
             let sx0 = x_lut[x2 * 2];
             let sx1 = x_lut[x2 * 2 + 1];
 
-            let p00 = &rgba[sy0 + sx0..sy0 + sx0 + 3];
-            let p01 = &rgba[sy0 + sx1..sy0 + sx1 + 3];
-            let p10 = &rgba[sy1 + sx0..sy1 + sx0 + 3];
-            let p11 = &rgba[sy1 + sx1..sy1 + sx1 + 3];
-
-            let (r00, g00, b00) = (i32::from(p00[0]), i32::from(p00[1]), i32::from(p00[2]));
-            let (r01, g01, b01) = (i32::from(p01[0]), i32::from(p01[1]), i32::from(p01[2]));
-            let (r10, g10, b10) = (i32::from(p10[0]), i32::from(p10[1]), i32::from(p10[2]));
-            let (r11, g11, b11) = (i32::from(p11[0]), i32::from(p11[1]), i32::from(p11[2]));
+            let (r00, g00, b00) = unpack_rgb::<BGRA>(&pixels[sy0 + sx0..sy0 + sx0 + 3]);
+            let (r01, g01, b01) = unpack_rgb::<BGRA>(&pixels[sy0 + sx1..sy0 + sx1 + 3]);
+            let (r10, g10, b10) = unpack_rgb::<BGRA>(&pixels[sy1 + sx0..sy1 + sx0 + 3]);
+            let (r11, g11, b11) = unpack_rgb::<BGRA>(&pixels[sy1 + sx1..sy1 + sx1 + 3]);
 
             y_plane[dy0 + x2 * 2] = bt709_y(r00, g00, b00);
             y_plane[dy0 + x2 * 2 + 1] = bt709_y(r01, g01, b01);
@@ -318,6 +600,51 @@ pub fn rgba_to_scaled_yuv420p(
         u_plane,
         v_plane,
     }
+}
+
+pub fn rgba_to_scaled_yuv420p(
+    frame_id: u64,
+    capture_timestamp_us: u64,
+    src_width: u32,
+    src_height: u32,
+    rgba: &[u8],
+    max_width: u32,
+    max_height: u32,
+) -> Yuv420pFrame {
+    let stride = (src_width as usize).saturating_mul(4);
+    packed32_strided_to_scaled_yuv420p::<false>(
+        frame_id,
+        capture_timestamp_us,
+        src_width,
+        src_height,
+        stride,
+        rgba,
+        max_width,
+        max_height,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bgra_strided_to_scaled_yuv420p(
+    frame_id: u64,
+    capture_timestamp_us: u64,
+    src_width: u32,
+    src_height: u32,
+    row_stride: usize,
+    bgra: &[u8],
+    max_width: u32,
+    max_height: u32,
+) -> Yuv420pFrame {
+    packed32_strided_to_scaled_yuv420p::<true>(
+        frame_id,
+        capture_timestamp_us,
+        src_width,
+        src_height,
+        row_stride,
+        bgra,
+        max_width,
+        max_height,
+    )
 }
 
 /// Animated synthetic YUV420P test source used for unit tests and headless fallback.
@@ -390,15 +717,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rgba_to_scaled_yuv420p_downscales_and_packs_planes() {
-        let src_w = 2560u32;
-        let src_h = 1440u32;
-        let rgba = vec![180u8; (src_w * src_h * 4) as usize];
-        let yuv = rgba_to_scaled_yuv420p(1, 1000, src_w, src_h, &rgba, 1280, 720);
-        assert_eq!(yuv.width, 1280);
-        assert_eq!(yuv.height, 720);
-        assert_eq!(yuv.y_plane.len(), 1280 * 720);
-        assert_eq!(yuv.u_plane.len(), 640 * 360);
-        assert_eq!(yuv.v_plane.len(), 640 * 360);
+    fn rgba_and_bgra_strided_to_scaled_yuv420p_match() {
+        let src_w = 640u32;
+        let src_h = 360u32;
+        let mut rgba = Vec::with_capacity((src_w * src_h * 4) as usize);
+        let stride = (src_w as usize * 4) + 64;
+        let mut bgra_strided = vec![0u8; stride * src_h as usize];
+
+        for y in 0..src_h as usize {
+            for x in 0..src_w as usize {
+                let r = ((x * 255) / src_w as usize) as u8;
+                let g = ((y * 255) / src_h as usize) as u8;
+                let b = 140u8;
+                rgba.extend_from_slice(&[r, g, b, 255]);
+                let off = y * stride + x * 4;
+                bgra_strided[off..off + 4].copy_from_slice(&[b, g, r, 255]);
+            }
+        }
+
+        let f_rgba = rgba_to_scaled_yuv420p(1, 1000, src_w, src_h, &rgba, 320, 180);
+        let f_bgra =
+            bgra_strided_to_scaled_yuv420p(1, 1000, src_w, src_h, stride, &bgra_strided, 320, 180);
+
+        assert_eq!(f_rgba.width, 320);
+        assert_eq!(f_rgba.height, 180);
+        assert_eq!(f_rgba.y_plane, f_bgra.y_plane);
+        assert_eq!(f_rgba.u_plane, f_bgra.u_plane);
+        assert_eq!(f_rgba.v_plane, f_bgra.v_plane);
+    }
+
+    #[test]
+    fn shareable_window_display_label_formats_cleanly() {
+        let w = ShareableWindow {
+            id: 1,
+            app_name: "Steam".into(),
+            title: "ELDEN RING".into(),
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(w.display_label(), "Steam — ELDEN RING");
     }
 }

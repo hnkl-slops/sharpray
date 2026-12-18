@@ -10,6 +10,7 @@ mod winit_iced;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::sync_channel;
 use std::time::{Duration, Instant};
 
 use iced_core::keyboard::Modifiers;
@@ -18,18 +19,25 @@ use iced_core::{Color, Font, Point, Size, Theme, clipboard, renderer};
 use iced_graphics::text::cosmic_text;
 use iced_graphics::{Shell, Viewport};
 use iced_runtime::user_interface::{self, UserInterface};
-use sharpray_capture::{Yuv420pFrame, open_best_capturer};
+use sharpray_audio::{AudioPlayer, HostSystemAudioCapturer};
+use sharpray_capture::{
+    AudioChunkSender, CapturePreset, CaptureTarget, SharedTargetRect, Yuv420pFrame,
+    list_shareable_windows, new_shared_target_rect, open_capturer_for_target,
+};
 use sharpray_codec::{H264StreamEncoder, load_or_download_openh264};
 use sharpray_discovery::{DiscoveryEvent, LanDiscovery, detect_primary_lan_ip, local_machine_name};
 use sharpray_input::{DesktopInputInjector, PhysicalGamepadReader, VirtualGamepadManager};
 use sharpray_net::{ClientEvent, ClientSession, ClientTelemetry, HostEvent, HostServer};
 use sharpray_protocol::{
-    DEFAULT_QUIC_PORT, DesktopControlInput, HostCapabilities, PointerDatagram, StreamConfig,
-    VideoCodec,
+    AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioPacket, DEFAULT_QUIC_PORT, DesktopControlInput,
+    HostCapabilities, PointerDatagram, StreamConfig, VideoCodec,
 };
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
-use ui::{ActiveStreamInfo, AppUiState, HUD_SAFE_RECT_HEIGHT, HUD_SAFE_RECT_WIDTH, Message};
+use ui::{
+    ActiveStreamInfo, AppUiState, HUD_SAFE_RECT_HEIGHT, HUD_SAFE_RECT_WIDTH, Message,
+    ShareSourceMode,
+};
 use video_pass::YuvVideoPass;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -40,14 +48,15 @@ use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
 use i18n::{Locale, UiNotice};
 
-const LOBBY_DEFAULT_SIZE: LogicalSize<f64> = LogicalSize::new(920.0, 560.0);
-const LOBBY_MIN_SIZE: LogicalSize<f64> = LogicalSize::new(760.0, 480.0);
-const LOBBY_MAX_SIZE: LogicalSize<f64> = LogicalSize::new(1080.0, 660.0);
+const LOBBY_DEFAULT_SIZE: LogicalSize<f64> = LogicalSize::new(960.0, 620.0);
+const LOBBY_MIN_SIZE: LogicalSize<f64> = LogicalSize::new(780.0, 500.0);
+const LOBBY_MAX_SIZE: LogicalSize<f64> = LogicalSize::new(1120.0, 720.0);
 
 type PendingConnectResult = anyhow::Result<(
     ClientSession,
     mpsc::UnboundedReceiver<ClientEvent>,
     watch::Receiver<Option<Arc<Yuv420pFrame>>>,
+    AudioPlayer,
 )>;
 
 /// Configures `cosmic-text` to use Japanese Han unification (`"ja"` instead of `"ja-JP"`,
@@ -85,7 +94,6 @@ fn configure_native_ui_font() -> Font {
         }
     }
 
-    // Replace `cosmic-text` FontSystem locale with `"ja"` so CJK fallback uses Japanese glyphs.
     let placeholder = cosmic_text::FontSystem::new_with_locale_and_db(
         "ja".to_string(),
         cosmic_text::fontdb::Database::new(),
@@ -259,12 +267,17 @@ struct ActiveHostRuntime {
     events_rx: mpsc::UnboundedReceiver<HostEvent>,
     stop_flag: Arc<AtomicBool>,
     force_idr_flag: Arc<AtomicBool>,
+    audio_enabled_flag: Arc<AtomicBool>,
+    target_watch_tx: watch::Sender<(CapturePreset, CaptureTarget)>,
+    target_rect: SharedTargetRect,
+    _system_audio_capturer: HostSystemAudioCapturer,
 }
 
 struct ActiveClientRuntime {
     session: ClientSession,
     events_rx: mpsc::UnboundedReceiver<ClientEvent>,
     frame_rx: watch::Receiver<Option<Arc<Yuv420pFrame>>>,
+    audio_player: AudioPlayer,
 }
 
 struct SharprayApp {
@@ -338,18 +351,78 @@ impl SharprayApp {
         }
     }
 
+    fn refresh_window_list(&mut self) {
+        self.ui_state.available_windows = list_shareable_windows();
+        if let CaptureTarget::Window { id, .. } = &self.ui_state.capture_target {
+            let still_open = self.ui_state.available_windows.iter().any(|w| w.id == *id);
+            if !still_open && let Some(first) = self.ui_state.available_windows.first() {
+                self.ui_state.capture_target = CaptureTarget::Window {
+                    id: first.id,
+                    label: first.display_label(),
+                };
+                self.notify_live_capture_target_changed();
+            }
+        }
+    }
+
+    fn notify_live_capture_target_changed(&self) {
+        if let Some(host) = &self.host_runtime {
+            let _ = host.target_watch_tx.send((
+                self.ui_state.capture_preset,
+                self.ui_state.capture_target.clone(),
+            ));
+        }
+    }
+
     fn handle_message(&mut self, msg: Message) {
         match msg {
             Message::ToggleLanguage => {
                 self.ui_state.locale = self.ui_state.locale.toggle();
             }
+            Message::SelectShareSourceMode(mode) => {
+                self.ui_state.share_source_mode = mode;
+                match mode {
+                    ShareSourceMode::FullScreen => {
+                        if self.ui_state.capture_target != CaptureTarget::PrimaryDisplay {
+                            self.ui_state.capture_target = CaptureTarget::PrimaryDisplay;
+                            self.notify_live_capture_target_changed();
+                        }
+                    }
+                    ShareSourceMode::Window => {
+                        self.ui_state.available_windows = list_shareable_windows();
+                        if matches!(self.ui_state.capture_target, CaptureTarget::PrimaryDisplay)
+                            && let Some(first) = self.ui_state.available_windows.first()
+                        {
+                            self.ui_state.capture_target = CaptureTarget::Window {
+                                id: first.id,
+                                label: first.display_label(),
+                            };
+                            self.notify_live_capture_target_changed();
+                        }
+                    }
+                }
+            }
+            Message::RefreshWindows => {
+                self.refresh_window_list();
+            }
+            Message::SelectWindowTarget(id, label) => {
+                let next = CaptureTarget::Window { id, label };
+                if self.ui_state.capture_target != next {
+                    self.ui_state.share_source_mode = ShareSourceMode::Window;
+                    self.ui_state.capture_target = next;
+                    self.notify_live_capture_target_changed();
+                }
+            }
             Message::SelectCapturePreset(preset) => {
                 if self.ui_state.capture_preset != preset {
                     self.ui_state.capture_preset = preset;
-                    if self.host_runtime.is_some() {
-                        self.stop_hosting();
-                        self.start_hosting();
-                    }
+                    self.notify_live_capture_target_changed();
+                }
+            }
+            Message::SetHostShareAudio(enabled) => {
+                self.ui_state.host_share_audio = enabled;
+                if let Some(host) = &self.host_runtime {
+                    host.audio_enabled_flag.store(enabled, Ordering::Relaxed);
                 }
             }
             Message::SetHostAllowMouseKeyboard(allowed) => {
@@ -380,6 +453,14 @@ impl SharprayApp {
                 }
                 self.sync_pointer_lock();
             }
+            Message::SetClientPlayAudio(play) => {
+                if let Some(stream) = &mut self.ui_state.active_stream {
+                    stream.play_audio = play;
+                }
+                if let Some(client) = &self.client_runtime {
+                    client.audio_player.set_muted(!play);
+                }
+            }
             Message::SetClientSendMouseKeyboard(enabled) => {
                 if let Some(stream) = &mut self.ui_state.active_stream {
                     stream.send_mouse_keyboard = enabled;
@@ -395,7 +476,20 @@ impl SharprayApp {
         }
         self.ui_state.notice = UiNotice::None;
 
+        if self.ui_state.share_source_mode == ShareSourceMode::Window
+            && matches!(self.ui_state.capture_target, CaptureTarget::PrimaryDisplay)
+        {
+            self.refresh_window_list();
+            if let Some(first) = self.ui_state.available_windows.first() {
+                self.ui_state.capture_target = CaptureTarget::Window {
+                    id: first.id,
+                    label: first.display_label(),
+                };
+            }
+        }
+
         let preset = self.ui_state.capture_preset;
+        let initial_target = self.ui_state.capture_target.clone();
         let (width, height) = preset.dimensions();
         let target_fps = preset.fps();
         let bitrate_kbps = preset.bitrate_kbps();
@@ -422,6 +516,7 @@ impl SharprayApp {
 
         let host_name = self.ui_state.machine_name.clone();
         let mut caps = HostCapabilities::for_current_os();
+        caps.audio_share = self.ui_state.host_share_audio;
         caps.mouse_keyboard = self.ui_state.host_allow_mouse_keyboard;
 
         let primary_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_QUIC_PORT);
@@ -446,18 +541,68 @@ impl SharprayApp {
 
                 let stop_flag = Arc::new(AtomicBool::new(false));
                 let force_idr_flag = Arc::new(AtomicBool::new(true));
+                let audio_enabled_flag = Arc::new(AtomicBool::new(self.ui_state.host_share_audio));
+                let target_rect = new_shared_target_rect();
+                let (target_watch_tx, target_watch_rx) =
+                    watch::channel((preset, initial_target.clone()));
+
+                let (audio_tx, audio_rx) = sync_channel::<Vec<i16>>(48);
+                let system_audio_capturer =
+                    HostSystemAudioCapturer::start(audio_tx.clone(), audio_enabled_flag.clone());
+
+                // Spawn low-latency QUIC audio datagram sender thread.
+                let audio_stop = stop_flag.clone();
+                let audio_enabled_for_tx = audio_enabled_flag.clone();
+                let audio_srv = server.clone();
+                let audio_rt = self.rt.handle().clone();
+                std::thread::Builder::new()
+                    .name("sharpray-audio-tx".into())
+                    .spawn(move || {
+                        let mut seq: u32 = 0;
+                        while !audio_stop.load(Ordering::Relaxed) {
+                            match audio_rx.recv_timeout(Duration::from_millis(50)) {
+                                Ok(samples) => {
+                                    if !audio_enabled_for_tx.load(Ordering::Relaxed)
+                                        || !audio_srv.has_connected_peers_blocking()
+                                    {
+                                        continue;
+                                    }
+                                    seq = seq.wrapping_add(1);
+                                    let pkt = AudioPacket {
+                                        seq,
+                                        sample_rate: AUDIO_SAMPLE_RATE,
+                                        channels: AUDIO_CHANNELS,
+                                        samples,
+                                    };
+                                    let srv = audio_srv.clone();
+                                    audio_rt.spawn(async move {
+                                        srv.broadcast_audio_packet(pkt).await;
+                                    });
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    })
+                    .ok();
 
                 let thread_stop = stop_flag.clone();
                 let thread_idr = force_idr_flag.clone();
+                let thread_audio_en = audio_enabled_flag.clone();
+                let thread_rect = target_rect.clone();
                 let bcast_server = server.clone();
                 let rt_handle = self.rt.handle().clone();
-                let capturer = open_best_capturer(preset);
 
                 std::thread::Builder::new()
                     .name("sharpray-capture-encode".into())
                     .spawn(move || {
                         run_host_capture_encode_loop(
-                            capturer,
+                            preset,
+                            initial_target,
+                            target_watch_rx,
+                            Some(audio_tx),
+                            thread_audio_en,
+                            thread_rect,
                             cfg,
                             bcast_server,
                             rt_handle,
@@ -474,6 +619,10 @@ impl SharprayApp {
                     events_rx,
                     stop_flag,
                     force_idr_flag,
+                    audio_enabled_flag,
+                    target_watch_tx,
+                    target_rect,
+                    _system_audio_capturer: system_audio_capturer,
                 });
             }
             Err(err) => {
@@ -500,7 +649,18 @@ impl SharprayApp {
         self.pending_connect_rx = Some(rx);
 
         self.rt.spawn(async move {
-            let res = ClientSession::connect(addr, client_name, true).await;
+            let audio_player = AudioPlayer::new();
+            let sink_player = audio_player.clone();
+            let res = ClientSession::connect(
+                addr,
+                client_name,
+                true,
+                Some(Arc::new(move |pkt| {
+                    sink_player.push_packet(&pkt);
+                })),
+            )
+            .await
+            .map(|(s, ev, fr)| (s, ev, fr, audio_player));
             let _ = tx.send(res);
         });
     }
@@ -508,6 +668,7 @@ impl SharprayApp {
     fn disconnect_client(&mut self, notice: UiNotice) {
         let was_streaming = self.ui_state.active_stream.is_some();
         if let Some(client) = self.client_runtime.take() {
+            client.audio_player.set_muted(true);
             client.session.disconnect();
         }
         self.pending_connect_rx = None;
@@ -686,12 +847,13 @@ impl SharprayApp {
         {
             self.pending_connect_rx = None;
             match result {
-                Ok((session, events_rx, frame_rx)) => {
+                Ok((session, events_rx, frame_rx, audio_player)) => {
                     self.ui_state.notice = UiNotice::None;
                     self.client_runtime = Some(ActiveClientRuntime {
                         session,
                         events_rx,
                         frame_rx,
+                        audio_player,
                     });
                     dirty = true;
                 }
@@ -734,7 +896,13 @@ impl SharprayApp {
                         }
                     }
                     HostEvent::PointerInput { event, .. } => {
-                        self.desktop_injector.apply_pointer(event);
+                        let bounds = host
+                            .target_rect
+                            .lock()
+                            .ok()
+                            .and_then(|g| *g)
+                            .map(|r| (r.x, r.y, r.width, r.height));
+                        self.desktop_injector.apply_pointer(event, bounds);
                     }
                     HostEvent::DesktopControl { event, .. } => {
                         self.desktop_injector.apply_control(event);
@@ -762,6 +930,7 @@ impl SharprayApp {
                             assigned_player_slot,
                             telemetry: ClientTelemetry::default(),
                             overlay_visible: false,
+                            play_audio: true,
                             send_mouse_keyboard: capabilities.mouse_keyboard,
                         });
                         apply_window_mode(self.gpu.as_ref(), true);
@@ -894,14 +1063,28 @@ impl SharprayApp {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_host_capture_encode_loop(
-    mut capturer: Box<dyn sharpray_capture::ScreenCapturer>,
+    mut current_preset: CapturePreset,
+    initial_target: CaptureTarget,
+    mut target_watch_rx: watch::Receiver<(CapturePreset, CaptureTarget)>,
+    audio_tx: Option<AudioChunkSender>,
+    audio_enabled_flag: Arc<AtomicBool>,
+    target_rect: SharedTargetRect,
     cfg: StreamConfig,
     server: HostServer,
     rt_handle: tokio::runtime::Handle,
     stop_flag: Arc<AtomicBool>,
     force_idr_flag: Arc<AtomicBool>,
 ) {
+    let mut capturer = open_capturer_for_target(
+        current_preset,
+        &initial_target,
+        audio_tx.clone(),
+        audio_enabled_flag.clone(),
+        target_rect.clone(),
+    );
+
     let mut h264_encoder = if cfg.codec == VideoCodec::H264 {
         match H264StreamEncoder::new(cfg.width, cfg.height, cfg.target_fps, cfg.bitrate_kbps) {
             Ok(enc) => Some(enc),
@@ -915,19 +1098,52 @@ fn run_host_capture_encode_loop(
     };
 
     let frame_period = Duration::from_micros(1_000_000 / u64::from(cfg.target_fps.max(1)));
+    let mut session_frame_id: u64 = 0;
 
     while !stop_flag.load(Ordering::Relaxed) {
         let tick_start = Instant::now();
+
+        // Live target or quality switch without disconnecting any connected players!
+        if target_watch_rx.has_changed().unwrap_or(false) {
+            let (next_preset, next_target) = target_watch_rx.borrow_and_update().clone();
+            // Drop previous OS capture stream cleanly before opening the replacement stream.
+            drop(capturer);
+            capturer = open_capturer_for_target(
+                next_preset,
+                &next_target,
+                audio_tx.clone(),
+                audio_enabled_flag.clone(),
+                target_rect.clone(),
+            );
+            if next_preset != current_preset {
+                current_preset = next_preset;
+                if cfg.codec == VideoCodec::H264 {
+                    let (w, h) = current_preset.dimensions();
+                    if let Ok(new_enc) = H264StreamEncoder::new(
+                        w,
+                        h,
+                        current_preset.fps(),
+                        current_preset.bitrate_kbps(),
+                    ) {
+                        h264_encoder = Some(new_enc);
+                    }
+                }
+            }
+            force_idr_flag.store(true, Ordering::Relaxed);
+        }
 
         if !server.has_connected_peers_blocking() {
             std::thread::sleep(Duration::from_millis(16));
             continue;
         }
 
-        let Ok(yuv) = capturer.next_frame() else {
+        let Ok(mut yuv) = capturer.next_frame() else {
             std::thread::sleep(Duration::from_millis(5));
             continue;
         };
+
+        session_frame_id = session_frame_id.wrapping_add(1);
+        yuv.frame_id = session_frame_id;
 
         if let Some(enc) = h264_encoder.as_mut() {
             if force_idr_flag.swap(false, Ordering::Relaxed) {

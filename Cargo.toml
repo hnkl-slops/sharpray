@@ -6,6 +6,7 @@ members = [
     "crates/sharpray-net",
     "crates/sharpray-input",
     "crates/sharpray-capture",
+    "crates/sharpray-audio",
     "crates/sharpray-codec",
     "crates/sharpray-app",
 ]
@@ -21,6 +22,7 @@ bincode = { version = "1.3" }
 bytes = "1"
 bytemuck = { version = "1.21", features = ["derive"] }
 bzip2-rs = "0.1.2"
+cpal = "0.18.2"
 enigo = "0.6"
 gilrs = "0.11"
 hostname = "0.3"
@@ -44,11 +46,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq = "3.6"
 wgpu = "27.0"
 winit = "0.30"
-xcap = { version = "0.10.1", default-features = false }
+xcap = { version = "0.10.1", default-features = false, features = ["wgc"] }
 
 sharpray-protocol = { path = "crates/sharpray-protocol" }
 sharpray-discovery = { path = "crates/sharpray-discovery" }
 sharpray-net = { path = "crates/sharpray-net" }
 sharpray-input = { path = "crates/sharpray-input" }
 sharpray-capture = { path = "crates/sharpray-capture" }
+sharpray-audio = { path = "crates/sharpray-audio" }
 sharpray-codec = { path = "crates/sharpray-codec" }

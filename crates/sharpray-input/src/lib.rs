@@ -65,7 +65,11 @@ impl DesktopInputInjector {
         self.enabled = enabled;
     }
 
-    pub fn apply_pointer(&mut self, ev: PointerDatagram) {
+    pub fn apply_pointer(
+        &mut self,
+        ev: PointerDatagram,
+        target_bounds: Option<(i32, i32, u32, u32)>,
+    ) {
         if !self.enabled {
             return;
         }
@@ -74,7 +78,11 @@ impl DesktopInputInjector {
         };
         match ev {
             PointerDatagram::MoveNormalized { x_norm, y_norm } => {
-                if let Ok((disp_w, disp_h)) = enigo.main_display() {
+                if let Some((bx, by, bw, bh)) = target_bounds {
+                    let x = bx + ((u64::from(x_norm) * u64::from(bw.max(1))) / 65535) as i32;
+                    let y = by + ((u64::from(y_norm) * u64::from(bh.max(1))) / 65535) as i32;
+                    let _ = enigo.move_mouse(x, y, Coordinate::Abs);
+                } else if let Ok((disp_w, disp_h)) = enigo.main_display() {
                     let x = ((u64::from(x_norm) * disp_w.max(1) as u64) / 65535) as i32;
                     let y = ((u64::from(y_norm) * disp_h.max(1) as u64) / 65535) as i32;
                     let _ = enigo.move_mouse(x, y, Coordinate::Abs);

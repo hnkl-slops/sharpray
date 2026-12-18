@@ -57,7 +57,7 @@ impl Locale {
 
     pub fn sharing_badge(self) -> &'static str {
         match self {
-            Self::Ja => "● 画面共有中",
+            Self::Ja => "● 共有中",
             Self::En => "● Sharing",
         }
     }
@@ -126,8 +126,50 @@ impl Locale {
 
     pub fn share_heading(self) -> &'static str {
         match self {
-            Self::Ja => "画面を共有する",
-            Self::En => "Share Screen",
+            Self::Ja => "共有する",
+            Self::En => "Share",
+        }
+    }
+
+    pub fn share_target_label(self) -> &'static str {
+        match self {
+            Self::Ja => "対象",
+            Self::En => "Target",
+        }
+    }
+
+    pub fn target_full_screen(self) -> &'static str {
+        match self {
+            Self::Ja => "画面全体",
+            Self::En => "Full Screen",
+        }
+    }
+
+    pub fn target_window(self) -> &'static str {
+        match self {
+            Self::Ja => "ウィンドウ",
+            Self::En => "Window",
+        }
+    }
+
+    pub fn refresh_windows_button(self) -> &'static str {
+        match self {
+            Self::Ja => "更新",
+            Self::En => "Refresh",
+        }
+    }
+
+    pub fn no_windows_found(self) -> &'static str {
+        match self {
+            Self::Ja => "共有できるウィンドウが見つかりません",
+            Self::En => "No open windows found",
+        }
+    }
+
+    pub fn share_game_audio_label(self) -> &'static str {
+        match self {
+            Self::Ja => "ゲームの音声も共有する",
+            Self::En => "Share game audio",
         }
     }
 
@@ -175,7 +217,7 @@ impl Locale {
 
     pub fn start_sharing_button(self) -> &'static str {
         match self {
-            Self::Ja => "画面共有を開始",
+            Self::Ja => "共有を開始",
             Self::En => "Start Sharing",
         }
     }
@@ -239,8 +281,15 @@ impl Locale {
 
     pub fn hud_mouse_key_label(self) -> &'static str {
         match self {
-            Self::Ja => "マウス・キーボード操作 (F9)",
+            Self::Ja => "マウス・キーボード (F9)",
             Self::En => "Mouse & Keyboard (F9)",
+        }
+    }
+
+    pub fn hud_audio_label(self) -> &'static str {
+        match self {
+            Self::Ja => "音声",
+            Self::En => "Audio",
         }
     }
 

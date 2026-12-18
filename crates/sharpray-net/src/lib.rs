@@ -18,9 +18,11 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use sharpray_capture::Yuv420pFrame;
 use sharpray_codec::{H264StreamDecoder, VideoReassembler, packetize_frame};
 use sharpray_protocol::{
-    ControlMessage, DatagramPacket, DesktopControlInput, GamepadRumble, GamepadState,
+    AudioPacket, ControlMessage, DatagramPacket, DesktopControlInput, GamepadRumble, GamepadState,
     HostCapabilities, PROTOCOL_VERSION, PeerOs, PointerDatagram, StreamConfig, VideoCodec,
 };
+
+pub type AudioPacketSink = Arc<dyn Fn(AudioPacket) + Send + Sync>;
 use tokio::sync::{RwLock, mpsc, watch};
 use tracing::{debug, info, warn};
 
@@ -313,6 +315,17 @@ impl HostServer {
         }
     }
 
+    pub async fn broadcast_audio_packet(&self, packet: AudioPacket) {
+        let peers = self.peers.read().await;
+        if peers.is_empty() {
+            return;
+        }
+        let wire = Bytes::from(DatagramPacket::Audio(packet).encode());
+        for peer in peers.values() {
+            let _ = peer.conn.send_datagram(wire.clone());
+        }
+    }
+
     pub fn shutdown(&self) {
         self.endpoint.close(0u32.into(), b"host_stopped");
     }
@@ -505,6 +518,7 @@ impl ClientSession {
         host_addr: SocketAddr,
         client_name: String,
         request_gamepad: bool,
+        audio_sink: Option<AudioPacketSink>,
     ) -> anyhow::Result<(
         Self,
         mpsc::UnboundedReceiver<ClientEvent>,
@@ -674,6 +688,11 @@ impl ClientSession {
                     Ok(DatagramPacket::Rumble(r)) => {
                         let _ = dgram_events.send(ClientEvent::Rumble(r));
                     }
+                    Ok(DatagramPacket::Audio(pkt)) => {
+                        if let Some(sink) = &audio_sink {
+                            sink(pkt);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -775,10 +794,17 @@ mod tests {
         .await
         .expect("bind host");
 
-        let (client, mut client_events, mut frame_rx) =
-            ClientSession::connect(host.local_addr(), "TestClient".into(), true)
-                .await
-                .expect("connect client");
+        let (audio_tx, mut audio_rx) = mpsc::unbounded_channel::<AudioPacket>();
+        let (client, mut client_events, mut frame_rx) = ClientSession::connect(
+            host.local_addr(),
+            "TestClient".into(),
+            true,
+            Some(Arc::new(move |pkt| {
+                let _ = audio_tx.send(pkt);
+            })),
+        )
+        .await
+        .expect("connect client");
 
         let connected = tokio::time::timeout(Duration::from_secs(2), client_events.recv())
             .await
@@ -877,6 +903,20 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(frame_rx.borrow().as_ref().unwrap().width, 160);
+
+        // 4. Game audio packet broadcast
+        host.broadcast_audio_packet(AudioPacket {
+            seq: 1,
+            sample_rate: 48_000,
+            channels: 2,
+            samples: vec![1024, -1024, 2048, -2048],
+        })
+        .await;
+        let recv_audio = tokio::time::timeout(Duration::from_secs(2), audio_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recv_audio.samples, vec![1024, -1024, 2048, -2048]);
 
         client.disconnect();
         host.shutdown();

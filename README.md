@@ -8,7 +8,8 @@ No account sign-up, no cloud servers, and no PIN codes—just open the app on tw
 
 ## What it does
 
-- **Game screen sharing**: Stream your screen (720p / 1080p 60fps H.264) over your local network.
+- **Window or full-screen sharing**: Share just your game window (or your entire screen), and switch windows anytime without stopping the stream.
+- **Game audio sharing**: Streams game audio alongside video (with a one-click mute toggle for guests).
 - **Controller sharing (up to 4 players)**: Plug a controller into the client PC and play local co-op games together on the host PC.
 - **Mouse & keyboard sharing**: Control the host PC remotely (`F9` to toggle on/off anytime).
 - **Auto-discovery**: Automatically finds other PCs running Sharpray on your LAN.
@@ -47,8 +48,8 @@ On Ubuntu / Debian Linux, install system libraries first:
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y pkg-config clang libclang-dev libdbus-1-dev libegl-dev \
-  libgbm-dev libpipewire-0.3-dev libudev-dev libx11-dev libxcursor-dev \
+sudo apt-get install -y pkg-config clang libasound2-dev libclang-dev libdbus-1-dev \
+  libegl-dev libgbm-dev libpipewire-0.3-dev libudev-dev libx11-dev libxcursor-dev \
   libxrandr-dev libxi-dev libxcb1-dev libxkbcommon-dev libwayland-dev libvulkan-dev
 ```
 
