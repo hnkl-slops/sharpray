@@ -40,6 +40,10 @@ use winit::window::{Window, WindowAttributes, WindowId};
 
 use i18n::{Locale, UiNotice};
 
+const LOBBY_DEFAULT_SIZE: LogicalSize<f64> = LogicalSize::new(920.0, 560.0);
+const LOBBY_MIN_SIZE: LogicalSize<f64> = LogicalSize::new(760.0, 480.0);
+const LOBBY_MAX_SIZE: LogicalSize<f64> = LogicalSize::new(1080.0, 660.0);
+
 type PendingConnectResult = anyhow::Result<(
     ClientSession,
     mpsc::UnboundedReceiver<ClientEvent>,
@@ -96,6 +100,31 @@ fn configure_native_ui_font() -> Font {
     match selected {
         Some(family) => Font::with_name(family),
         None => Font::DEFAULT,
+    }
+}
+
+fn apply_window_mode(gpu: Option<&GpuContext>, is_streaming: bool) {
+    let Some(gpu) = gpu else {
+        return;
+    };
+    if is_streaming {
+        gpu.window.set_max_inner_size(None::<LogicalSize<f64>>);
+    } else {
+        if gpu.window.is_maximized() {
+            gpu.window.set_maximized(false);
+        }
+        gpu.window.set_max_inner_size(Some(LOBBY_MAX_SIZE));
+        let cur = gpu
+            .window
+            .inner_size()
+            .to_logical::<f64>(gpu.window.scale_factor());
+        if cur.width > LOBBY_MAX_SIZE.width || cur.height > LOBBY_MAX_SIZE.height {
+            let clamped = LogicalSize::new(
+                cur.width.min(LOBBY_MAX_SIZE.width),
+                cur.height.min(LOBBY_MAX_SIZE.height),
+            );
+            let _ = gpu.window.request_inner_size(clamped);
+        }
     }
 }
 
@@ -467,12 +496,16 @@ impl SharprayApp {
     }
 
     fn disconnect_client(&mut self, notice: UiNotice) {
+        let was_streaming = self.ui_state.active_stream.is_some();
         if let Some(client) = self.client_runtime.take() {
             client.session.disconnect();
         }
         self.pending_connect_rx = None;
         self.ui_state.active_stream = None;
         self.ui_state.notice = notice;
+        if was_streaming {
+            apply_window_mode(self.gpu.as_ref(), false);
+        }
     }
 
     fn is_cursor_over_hud(&self, pos: Point) -> bool {
@@ -680,6 +713,7 @@ impl SharprayApp {
                             overlay_visible: false,
                             send_mouse_keyboard: capabilities.mouse_keyboard,
                         });
+                        apply_window_mode(self.gpu.as_ref(), true);
                         client
                             .session
                             .send_gamepad_state(self.gamepad_reader.latest_state());
@@ -904,8 +938,9 @@ impl ApplicationHandler for SharprayApp {
         }
         let attrs = WindowAttributes::default()
             .with_title("Sharpray")
-            .with_inner_size(LogicalSize::new(980.0, 600.0))
-            .with_min_inner_size(LogicalSize::new(780.0, 500.0));
+            .with_inner_size(LOBBY_DEFAULT_SIZE)
+            .with_min_inner_size(LOBBY_MIN_SIZE)
+            .with_max_inner_size(LOBBY_MAX_SIZE);
 
         match event_loop.create_window(attrs) {
             Ok(win) => {
