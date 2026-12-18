@@ -80,6 +80,11 @@ impl DesktopInputInjector {
                     let _ = enigo.move_mouse(x, y, Coordinate::Abs);
                 }
             }
+            PointerDatagram::MoveRelative { dx, dy } => {
+                if dx != 0 || dy != 0 {
+                    let _ = enigo.move_mouse(i32::from(dx), i32::from(dy), Coordinate::Rel);
+                }
+            }
             PointerDatagram::Wheel { delta_x, delta_y } => {
                 if delta_y != 0 {
                     let steps = (i32::from(-delta_y) / 10).clamp(-12, 12);

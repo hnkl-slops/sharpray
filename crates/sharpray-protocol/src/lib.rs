@@ -172,10 +172,11 @@ pub enum DesktopControlInput {
     },
 }
 
-/// Unreliable high-rate pointer motion & scroll wheel events (0..=65535 normalized video coordinates).
+/// Unreliable high-rate pointer motion & scroll wheel events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointerDatagram {
     MoveNormalized { x_norm: u16, y_norm: u16 },
+    MoveRelative { dx: i16, dy: i16 },
     Wheel { delta_x: i16, delta_y: i16 },
 }
 
@@ -316,6 +317,7 @@ const TAG_RUMBLE: u8 = 0x02;
 const TAG_VIDEO: u8 = 0x03;
 const TAG_POINTER_MOVE: u8 = 0x04;
 const TAG_POINTER_WHEEL: u8 = 0x05;
+const TAG_POINTER_REL: u8 = 0x06;
 
 impl DatagramPacket {
     /// Fast hand-packed little-endian encoding to avoid allocations/overhead on 250Hz input & video packets.
@@ -369,6 +371,13 @@ impl DatagramPacket {
                 buf.push(TAG_POINTER_MOVE);
                 buf.extend_from_slice(&x_norm.to_le_bytes());
                 buf.extend_from_slice(&y_norm.to_le_bytes());
+                buf
+            }
+            Self::Pointer(PointerDatagram::MoveRelative { dx, dy }) => {
+                let mut buf = Vec::with_capacity(5);
+                buf.push(TAG_POINTER_REL);
+                buf.extend_from_slice(&dx.to_le_bytes());
+                buf.extend_from_slice(&dy.to_le_bytes());
                 buf
             }
             Self::Pointer(PointerDatagram::Wheel { delta_x, delta_y }) => {
@@ -453,6 +462,15 @@ impl DatagramPacket {
                     delta_y: i16::from_le_bytes(rest[2..4].try_into().unwrap()),
                 }))
             }
+            TAG_POINTER_REL => {
+                if rest.len() < 4 {
+                    return Err(ProtocolError::PacketTooShort(bytes.len()));
+                }
+                Ok(Self::Pointer(PointerDatagram::MoveRelative {
+                    dx: i16::from_le_bytes(rest[0..2].try_into().unwrap()),
+                    dy: i16::from_le_bytes(rest[2..4].try_into().unwrap()),
+                }))
+            }
             other => Err(ProtocolError::UnknownDatagramTag(other)),
         }
     }
@@ -484,6 +502,9 @@ mod tests {
             y_norm: 16384,
         });
         assert_eq!(ptr, DatagramPacket::decode(&ptr.encode()).unwrap());
+
+        let rel = DatagramPacket::Pointer(PointerDatagram::MoveRelative { dx: -45, dy: 18 });
+        assert_eq!(rel, DatagramPacket::decode(&rel.encode()).unwrap());
     }
 
     #[test]

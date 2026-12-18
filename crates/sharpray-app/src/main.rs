@@ -33,10 +33,10 @@ use ui::{ActiveStreamInfo, AppUiState, HUD_SAFE_RECT_HEIGHT, HUD_SAFE_RECT_WIDTH
 use video_pass::YuvVideoPass;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key as WinitKey, NamedKey};
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
 use i18n::{Locale, UiNotice};
 
@@ -275,6 +275,10 @@ struct SharprayApp {
     ui_state: AppUiState,
 
     // Input & iced state
+    window_focused: bool,
+    pointer_locked: bool,
+    rel_mouse_rem_x: f64,
+    rel_mouse_rem_y: f64,
     cursor_position: Option<Point>,
     modifiers: Modifiers,
     pending_iced_events: Vec<iced_core::Event>,
@@ -316,6 +320,10 @@ impl SharprayApp {
             gpu: None,
             theme: Theme::TokyoNight,
             ui_state,
+            window_focused: true,
+            pointer_locked: false,
+            rel_mouse_rem_x: 0.0,
+            rel_mouse_rem_y: 0.0,
             cursor_position: None,
             modifiers: Modifiers::empty(),
             pending_iced_events: Vec::new(),
@@ -370,11 +378,13 @@ impl SharprayApp {
                 if let Some(stream) = &mut self.ui_state.active_stream {
                     stream.overlay_visible = !stream.overlay_visible;
                 }
+                self.sync_pointer_lock();
             }
             Message::SetClientSendMouseKeyboard(enabled) => {
                 if let Some(stream) = &mut self.ui_state.active_stream {
                     stream.send_mouse_keyboard = enabled;
                 }
+                self.sync_pointer_lock();
             }
         }
     }
@@ -506,6 +516,46 @@ impl SharprayApp {
         if was_streaming {
             apply_window_mode(self.gpu.as_ref(), false);
         }
+        self.sync_pointer_lock();
+    }
+
+    /// Locks & hides the OS cursor whenever the streaming client window is focused,
+    /// Mouse/Keyboard forwarding is enabled, and the `F10` overlay menu is closed.
+    fn sync_pointer_lock(&mut self) {
+        let should_lock = self.window_focused
+            && self
+                .ui_state
+                .active_stream
+                .as_ref()
+                .is_some_and(|s| s.send_mouse_keyboard && !s.overlay_visible);
+
+        if should_lock == self.pointer_locked {
+            return;
+        }
+
+        let Some(gpu) = &self.gpu else {
+            self.pointer_locked = false;
+            return;
+        };
+
+        if should_lock {
+            let grabbed = gpu
+                .window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| gpu.window.set_cursor_grab(CursorGrabMode::Confined));
+            if grabbed.is_ok() {
+                gpu.window.set_cursor_visible(false);
+                self.pointer_locked = true;
+                self.rel_mouse_rem_x = 0.0;
+                self.rel_mouse_rem_y = 0.0;
+            }
+        } else {
+            let _ = gpu.window.set_cursor_grab(CursorGrabMode::None);
+            gpu.window.set_cursor_visible(true);
+            self.pointer_locked = false;
+            self.rel_mouse_rem_x = 0.0;
+            self.rel_mouse_rem_y = 0.0;
+        }
     }
 
     fn is_cursor_over_hud(&self, pos: Point) -> bool {
@@ -533,7 +583,7 @@ impl SharprayApp {
 
         let logical_win = gpu.viewport.logical_size();
         match event {
-            WindowEvent::CursorMoved { position, .. } => {
+            WindowEvent::CursorMoved { position, .. } if !self.pointer_locked => {
                 let pt = position.to_logical::<f32>(gpu.window.scale_factor());
                 if let Some((x_norm, y_norm)) = gpu.video_pass.map_point_to_video_norm(
                     pt.x,
@@ -548,7 +598,8 @@ impl SharprayApp {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = *state == ElementState::Pressed;
-                if pressed
+                if !self.pointer_locked
+                    && pressed
                     && self
                         .cursor_position
                         .is_some_and(|pos| self.is_cursor_over_hud(pos))
@@ -750,6 +801,8 @@ impl SharprayApp {
         if should_leave {
             self.disconnect_client(UiNotice::None);
             dirty = true;
+        } else {
+            self.sync_pointer_lock();
         }
 
         dirty
@@ -979,6 +1032,10 @@ impl ApplicationHandler for SharprayApp {
                 event_loop.exit();
                 return;
             }
+            WindowEvent::Focused(focused) => {
+                self.window_focused = *focused;
+                self.sync_pointer_lock();
+            }
             WindowEvent::Resized(size) => {
                 if let Some(gpu) = self.gpu.as_mut() {
                     let scale = gpu.window.scale_factor();
@@ -1032,12 +1089,48 @@ impl ApplicationHandler for SharprayApp {
 
         self.try_forward_desktop_event(&event);
 
+        if self.pointer_locked {
+            return;
+        }
+
         if let Some(gpu) = &self.gpu
             && let Some(iced_ev) =
                 winit_iced::convert_window_event(&event, gpu.window.scale_factor(), self.modifiers)
         {
             self.pending_iced_events.push(iced_ev);
             gpu.window.request_redraw();
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if !self.pointer_locked {
+            return;
+        }
+        let DeviceEvent::MouseMotion { delta: (dx, dy) } = event else {
+            return;
+        };
+        let Some(client) = &self.client_runtime else {
+            return;
+        };
+
+        let acc_x = self.rel_mouse_rem_x + dx;
+        let acc_y = self.rel_mouse_rem_y + dy;
+        let step_x = acc_x.trunc();
+        let step_y = acc_y.trunc();
+        self.rel_mouse_rem_x = acc_x - step_x;
+        self.rel_mouse_rem_y = acc_y - step_y;
+
+        let ix = step_x.clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        let iy = step_y.clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        if ix != 0 || iy != 0 {
+            client
+                .session
+                .send_pointer_datagram(PointerDatagram::MoveRelative { dx: ix, dy: iy });
         }
     }
 
