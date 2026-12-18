@@ -19,7 +19,8 @@ use sharpray_capture::Yuv420pFrame;
 use sharpray_codec::{H264StreamDecoder, VideoReassembler, packetize_frame};
 use sharpray_protocol::{
     AudioPacket, ControlMessage, DatagramPacket, DesktopControlInput, GamepadRumble, GamepadState,
-    HostCapabilities, PROTOCOL_VERSION, PeerOs, PointerDatagram, StreamConfig, VideoCodec,
+    HostCapabilities, MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION, PeerOs, PointerDatagram,
+    StreamConfig, VideoCodec,
 };
 
 pub type AudioPacketSink = Arc<dyn Fn(AudioPacket) + Send + Sync>;
@@ -368,16 +369,18 @@ async fn handle_incoming_client(
         anyhow::bail!("expected Hello message from {remote_addr}");
     };
 
-    if protocol_version != PROTOCOL_VERSION {
+    if !(MIN_COMPATIBLE_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&protocol_version) {
         write_control(
             &mut send,
             &ControlMessage::Reject {
                 reason: format!(
-                    "protocol version mismatch (client={protocol_version}, host={PROTOCOL_VERSION})"
+                    "version mismatch (client=v{protocol_version}, host=v{PROTOCOL_VERSION}) — please update Sharpray on both PCs"
                 ),
             },
         )
         .await?;
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(1), send.stopped()).await;
         return Ok(());
     }
 

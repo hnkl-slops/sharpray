@@ -39,14 +39,14 @@ jobs:
             os: macos-latest
             target: aarch64-apple-darwin
             artifact_name: sharpray-macos-arm64
-            archive_ext: tar.gz
+            archive_ext: dmg
             run_tests: true
 
           - name: macOS (Intel x86_64)
             os: macos-latest
             target: x86_64-apple-darwin
             artifact_name: sharpray-macos-x86_64
-            archive_ext: tar.gz
+            archive_ext: dmg
             run_tests: false
 
     steps:
@@ -129,14 +129,23 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --bin sharpray --target ${{ matrix.target }}
 
-      - name: Package archive (Unix)
-        if: runner.os != 'Windows'
+      - name: Package archive (Linux)
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/sharpray" dist/sharpray
           chmod +x dist/sharpray
           tar -C dist -czf "${{ matrix.artifact_name }}.tar.gz" sharpray
+
+      - name: Package Sharpray.app bundle & DMG (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          bash scripts/bundle-macos.sh \
+            "target/${{ matrix.target }}/release/sharpray" \
+            "${{ matrix.artifact_name }}.dmg" \
+            dist
 
       - name: Package archive (Windows)
         if: runner.os == 'Windows'
@@ -162,15 +171,68 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          NOTES_FILE="${RUNNER_TEMP:-/tmp}/sharpray-release-notes.md"
+          cat <<'EOF' > "${NOTES_FILE}"
+          ## Downloads
+
+          | OS | File |
+          | :--- | :--- |
+          | **macOS (Apple Silicon / M1–M4)** | `sharpray-macos-arm64.dmg` (`Sharpray.app`) |
+          | **macOS (Intel)** | `sharpray-macos-x86_64.dmg` (`Sharpray.app`) |
+          | **Windows (x64)** | `sharpray-windows-x86_64.zip` (`sharpray.exe`) |
+          | **Linux (x86_64)** | `sharpray-linux-x86_64.tar.gz` (`sharpray`) |
+
+          ---
+
+          ## 未署名アプリの起動方法（証明書警告の解除手順）
+
+          本リリースのバイナリは Apple Developer ID / Windows コード署名証明書による署名を行っていないため、初回起動時に OS の保護警告が表示されます。以下の手順で起動できます。
+
+          ### macOS (`Sharpray.app`)
+          1. `.dmg` を開いて `Sharpray.app` を `Applications`（アプリケーション）フォルダへドラッグ＆ドロップします。
+          2. 「開発元を検証できないため開けません」または「"Sharpray.app" は壊れているため開けません」と表示された場合は、ターミナルで以下を実行して検疫属性を解除してください：
+             ```bash
+             xattr -cr /Applications/Sharpray.app
+             ```
+             （または **システム設定 → プライバシーとセキュリティ** の下部に表示される **「このまま開く」** をクリックしても起動できます）
+          3. 画面・ゲーム音声を共有する際は、**システム設定 → プライバシーとセキュリティ → 画面収録とシステムオーディオ録音**（マウス・キーボード操作を受け取る場合は **アクセシビリティ**）で `Sharpray` をオンにしてください。
+
+          ### Windows (`sharpray.exe`)
+          - 「Windows によって PC が保護されました」(Microsoft Defender SmartScreen) が表示された場合は、**「詳細情報」** をクリックし、**「実行」** を押してください。
+
+          ---
+
+          ## How to Open Unsigned Builds (macOS Gatekeeper / Windows SmartScreen)
+
+          ### macOS (`Sharpray.app`)
+          1. Open the `.dmg` and drag `Sharpray.app` into `/Applications`.
+          2. Clear macOS Gatekeeper quarantine before first launch:
+             ```bash
+             xattr -cr /Applications/Sharpray.app
+             ```
+             (Alternatively, open **System Settings → Privacy & Security** and click **Open Anyway**.)
+
+          ### Windows (`sharpray.exe`)
+          - If Windows SmartScreen appears, click **More info** → **Run anyway**.
+          EOF
+          # Strip leading 10-space YAML indentation
+          sed -i.bak 's/^          //' "${NOTES_FILE}" && rm -f "${NOTES_FILE}.bak"
+
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
-            EXTRA_ARGS=(--generate-notes)
+            CREATE_FLAGS=(--notes-file "${NOTES_FILE}")
           else
             TAG="dev-latest"
-            EXTRA_ARGS=(--prerelease --notes "Automated build from commit ${GITHUB_SHA}")
+            CREATE_FLAGS=(--prerelease --notes-file "${NOTES_FILE}")
           fi
+
           for _ in 1 2 3 4; do
             gh release view "${TAG}" >/dev/null 2>&1 && break
-            gh release create "${TAG}" --target "${GITHUB_SHA}" --title "${TAG}" "${EXTRA_ARGS[@]}" >/dev/null 2>&1 || sleep 2
+            gh release create "${TAG}" --target "${GITHUB_SHA}" --title "${TAG}" "${CREATE_FLAGS[@]}" >/dev/null 2>&1 || sleep 2
           done
+
+          gh release edit "${TAG}" --notes-file "${NOTES_FILE}" >/dev/null 2>&1 || true
+          if [[ "${RUNNER_OS}" == "macOS" ]]; then
+            gh release delete-asset "${TAG}" "${{ matrix.artifact_name }}.tar.gz" --yes >/dev/null 2>&1 || true
+          fi
           gh release upload "${TAG}" "${{ matrix.artifact_name }}.${{ matrix.archive_ext }}" --clobber

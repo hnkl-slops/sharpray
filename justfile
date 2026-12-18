@@ -47,6 +47,11 @@ fmt-check:
 build-release:
     cargo build --release --bin sharpray
 
+# Build macOS Sharpray.app bundle (and dist/Sharpray.dmg)
+bundle-macos:
+    cargo build --release --bin sharpray
+    bash scripts/bundle-macos.sh target/release/sharpray target/release/Sharpray.dmg target/release
+
 # Remove build artifacts
 clean:
     cargo clean

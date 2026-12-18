@@ -858,7 +858,7 @@ impl SharprayApp {
                     dirty = true;
                 }
                 Err(err) => {
-                    self.ui_state.notice = UiNotice::Error(err.to_string());
+                    self.ui_state.notice = UiNotice::Error(format!("{err:#}"));
                     dirty = true;
                 }
             }

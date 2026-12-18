@@ -26,6 +26,20 @@ No account sign-up, no cloud servers, and no PIN codes—just open the app on tw
 
 *\*Due to macOS driver restrictions, macOS hosts cannot create virtual controllers (screen + mouse/keyboard sharing still work). Connecting from a macOS client to a Windows or Linux host supports controllers normally.*
 
+## Installation & Opening Unsigned Releases
+
+Release builds are not signed with an Apple Developer ID or Windows code-signing certificate:
+
+- **macOS (`Sharpray.app` / `.dmg`)**:
+  1. Open the `.dmg` and drag `Sharpray.app` to `Applications`.
+  2. If macOS blocks launch ("cannot be verified" or "is damaged"), run:
+     ```bash
+     xattr -cr /Applications/Sharpray.app
+     ```
+     (Or click **Open Anyway** in **System Settings → Privacy & Security**.)
+- **Windows (`sharpray.exe` / `.zip`)**:
+  - If Windows SmartScreen appears, click **More info** → **Run anyway**.
+
 ## How to Use
 
 1. Open **Sharpray** on both PCs.

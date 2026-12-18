@@ -3,8 +3,9 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Protocol wire version.
+/// Protocol wire version (accepts >= MIN_COMPATIBLE_PROTOCOL_VERSION since v2 and v3 share control/video layout).
 pub const PROTOCOL_VERSION: u16 = 3;
+pub const MIN_COMPATIBLE_PROTOCOL_VERSION: u16 = 2;
 
 /// Standard low-latency game audio stream format (48 kHz stereo 16-bit PCM in 5 ms datagrams).
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
@@ -17,8 +18,10 @@ pub const DEFAULT_QUIC_PORT: u16 = 47990;
 /// mDNS service type advertised on the local network.
 pub const MDNS_SERVICE_TYPE: &str = "_sharpray._udp.local.";
 
-/// Maximum safe QUIC datagram payload budget on standard 1500 MTU Ethernet/Wi-Fi LANs.
-pub const MAX_VIDEO_FRAGMENT_PAYLOAD: usize = 1150;
+/// Maximum safe QUIC datagram payload budget.
+/// Kept at 1080 bytes so `29 (VideoFragment header) + 1080 = 1109 bytes` always fits inside
+/// QUIC's guaranteed initial 1200-byte MTU (`max_datagram_size() == 1168`) before PMTUD completes.
+pub const MAX_VIDEO_FRAGMENT_PAYLOAD: usize = 1080;
 
 #[derive(Debug, Error)]
 pub enum ProtocolError {
