@@ -10,8 +10,8 @@ const YUV_WGSL: &str = r#"
 struct VideoUniform {
     scale_x: f32,
     scale_y: f32,
-    _pad0: f32,
-    _pad1: f32,
+    is_srgb_surface: u32,
+    _pad1: u32,
 };
 
 @group(0) @binding(0) var y_tex: texture_2d<f32>;
@@ -36,6 +36,12 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(lo, hi, c > vec3<f32>(0.04045));
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Aspect-ratio-preserving letterbox remap around center (0.5, 0.5).
@@ -43,20 +49,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         + vec2<f32>(0.5, 0.5);
 
     if (centered.x < 0.0 || centered.x > 1.0 || centered.y < 0.0 || centered.y > 1.0) {
-        return vec4<f32>(0.02, 0.025, 0.035, 1.0);
+        let bg = vec3<f32>(0.03, 0.035, 0.045);
+        let out_bg = select(bg, srgb_to_linear(bg), params.is_srgb_surface != 0u);
+        return vec4<f32>(out_bg, 1.0);
     }
 
     let y = textureSample(y_tex, tex_sampler, centered).r;
-    let u = textureSample(u_tex, tex_sampler, centered).r - 0.5;
-    let v = textureSample(v_tex, tex_sampler, centered).r - 0.5;
+    let u = textureSample(u_tex, tex_sampler, centered).r - (128.0 / 255.0);
+    let v = textureSample(v_tex, tex_sampler, centered).r - (128.0 / 255.0);
 
-    // BT.709 limited-range YUV420P to linear/sRGB conversion.
-    let y_lin = max((y - 0.062745) * 1.164384, 0.0);
-    let r = y_lin + 1.792741 * v;
-    let g = y_lin - 0.213249 * u - 0.532909 * v;
-    let b = y_lin + 2.112402 * u;
+    // BT.709 limited-range Y'CbCr -> gamma-encoded sRGB R'G'B'.
+    let y_srgb = max((y - (16.0 / 255.0)) * (255.0 / 219.0), 0.0);
+    let r = y_srgb + 1.792741 * v;
+    let g = y_srgb - 0.213249 * u - 0.532909 * v;
+    let b = y_srgb + 2.112402 * u;
+    let srgb = clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
 
-    return vec4<f32>(clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    // `*Srgb` swapchain surfaces automatically apply linear->sRGB gamma on write;
+    // linearize here so gamma is not applied twice (which lifts dark/near-black tones).
+    let out_rgb = select(srgb, srgb_to_linear(srgb), params.is_srgb_surface != 0u);
+    return vec4<f32>(out_rgb, 1.0);
 }
 "#;
 
@@ -65,8 +77,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 struct VideoUniform {
     scale_x: f32,
     scale_y: f32,
-    _pad0: f32,
-    _pad1: f32,
+    is_srgb_surface: u32,
+    _pad1: u32,
 }
 
 struct PlaneTextures {
@@ -83,6 +95,7 @@ pub struct YuvVideoPass {
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     uniform_buffer: wgpu::Buffer,
+    is_srgb_surface: bool,
     planes: Option<PlaneTextures>,
     last_uploaded_frame_id: u64,
 }
@@ -184,6 +197,7 @@ impl YuvVideoPass {
             bind_group_layout,
             sampler,
             uniform_buffer,
+            is_srgb_surface: surface_format.is_srgb(),
             planes: None,
             last_uploaded_frame_id: 0,
         }
@@ -332,11 +346,27 @@ impl YuvVideoPass {
             let uniform = VideoUniform {
                 scale_x,
                 scale_y,
-                _pad0: 0.0,
-                _pad1: 0.0,
+                is_srgb_surface: u32::from(self.is_srgb_surface),
+                _pad1: 0,
             };
             queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniform));
         }
+
+        let clear_color = if self.is_srgb_surface {
+            wgpu::Color {
+                r: 0.0023,
+                g: 0.0027,
+                b: 0.0035,
+                a: 1.0,
+            }
+        } else {
+            wgpu::Color {
+                r: 0.03,
+                g: 0.035,
+                b: 0.045,
+                a: 1.0,
+            }
+        };
 
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -345,12 +375,7 @@ impl YuvVideoPass {
                     view: target,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.02,
-                            g: 0.025,
-                            b: 0.035,
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
