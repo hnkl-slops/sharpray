@@ -114,11 +114,14 @@ jobs:
           Copy-Item "target/${{ matrix.target }}/release/sharpray.exe" -Destination "dist/sharpray.exe"
           Compress-Archive -Path "dist/sharpray.exe" -DestinationPath "${{ matrix.artifact_name }}.zip" -Force
 
-      - name: Upload build artifact
+      - name: Upload build artifact (manual dispatch only)
+        if: github.event_name == 'workflow_dispatch'
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.artifact_name }}.${{ matrix.archive_ext }}
+          retention-days: 1
           if-no-files-found: error
 
       - name: Publish to GitHub Release on tag push
