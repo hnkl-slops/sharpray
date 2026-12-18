@@ -1,0 +1,19 @@
+[package]
+name = "sharpray-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+enigo.workspace = true
+gilrs.workspace = true
+sharpray-protocol.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev = "0.12"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+vigem-client = "0.1"

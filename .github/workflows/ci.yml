@@ -1,0 +1,121 @@
+name: Build & Test (Windows / macOS / Linux)
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux (x86_64)
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact_name: sharpray-linux-x86_64
+            archive_ext: tar.gz
+            run_tests: true
+
+          - name: Windows (x86_64)
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact_name: sharpray-windows-x86_64
+            archive_ext: zip
+            run_tests: true
+
+          - name: macOS (Apple Silicon arm64)
+            os: macos-latest
+            target: aarch64-apple-darwin
+            artifact_name: sharpray-macos-arm64
+            archive_ext: tar.gz
+            run_tests: true
+
+          - name: macOS (Intel x86_64)
+            os: macos-latest
+            target: x86_64-apple-darwin
+            artifact_name: sharpray-macos-x86_64
+            archive_ext: tar.gz
+            run_tests: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libclang-dev \
+            libdbus-1-dev \
+            libpipewire-0.3-dev \
+            libudev-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libvulkan-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Run workspace unit & integration tests
+        if: matrix.run_tests
+        run: cargo test --workspace --locked --target ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin sharpray --target ${{ matrix.target }}
+
+      - name: Package archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/sharpray" dist/sharpray
+          chmod +x dist/sharpray
+          tar -C dist -czf "${{ matrix.artifact_name }}.tar.gz" sharpray
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/sharpray.exe" -Destination "dist/sharpray.exe"
+          Compress-Archive -Path "dist/sharpray.exe" -DestinationPath "${{ matrix.artifact_name }}.zip" -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_name }}.${{ matrix.archive_ext }}
+          if-no-files-found: error
+
+      - name: Publish to GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.artifact_name }}.${{ matrix.archive_ext }}
+          generate_release_notes: true
