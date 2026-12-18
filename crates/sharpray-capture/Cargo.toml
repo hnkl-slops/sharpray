@@ -6,5 +6,5 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-scap.workspace = true
 tracing.workspace = true
+xcap.workspace = true

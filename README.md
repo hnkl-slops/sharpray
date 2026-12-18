@@ -47,9 +47,9 @@ On Ubuntu / Debian Linux, install system libraries first:
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y pkg-config libclang-dev libdbus-1-dev libpipewire-0.3-dev \
-  libudev-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxcb1-dev \
-  libxkbcommon-dev libwayland-dev libvulkan-dev
+sudo apt-get install -y pkg-config clang libclang-dev libdbus-1-dev libegl-dev \
+  libgbm-dev libpipewire-0.3-dev libudev-dev libx11-dev libxcursor-dev \
+  libxrandr-dev libxi-dev libxcb1-dev libxkbcommon-dev libwayland-dev libvulkan-dev
 ```
 
 Common commands (with [`just`](https://github.com/casey/just) or `cargo`):

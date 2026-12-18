@@ -47,9 +47,9 @@ Ubuntu / Debian 系 Linux の場合のみ、ビルド前に以下のパッケー
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y pkg-config libclang-dev libdbus-1-dev libpipewire-0.3-dev \
-  libudev-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxcb1-dev \
-  libxkbcommon-dev libwayland-dev libvulkan-dev
+sudo apt-get install -y pkg-config clang libclang-dev libdbus-1-dev libegl-dev \
+  libgbm-dev libpipewire-0.3-dev libudev-dev libx11-dev libxcursor-dev \
+  libxrandr-dev libxi-dev libxcb1-dev libxkbcommon-dev libwayland-dev libvulkan-dev
 ```
 
 [`just`](https://github.com/casey/just)（または `cargo`）で起動・テストできます：

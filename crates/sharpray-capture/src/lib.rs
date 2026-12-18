@@ -1,11 +1,11 @@
-//! Cross-platform OS screen capture (`scap`: ScreenCaptureKit / Windows.Graphics.Capture / PipeWire)
-//! with fast NV12 & BGRA/RGBx -> Planar YUV420P conversion and automatic synthetic test fallback.
+//! Cross-platform OS screen capture powered by `xcap`
+//! (macOS `ScreenCaptureKit`, Windows `DXGI Desktop Duplication`, Linux `PipeWire` / `XCB`)
+//! with fused scaling + RGBA -> Planar YUV420P conversion and synthetic test fallback.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use scap::capturer::{Capturer, Options, Resolution};
-use scap::frame::{Frame, FrameType, VideoFrame, YUVFrame};
 use tracing::{info, warn};
+use xcap::{FrameBufferPool, FrameReceiver, Monitor, VideoRecorder};
 
 pub fn now_micros() -> u64 {
     SystemTime::now()
@@ -62,7 +62,6 @@ impl Yuv420pFrame {
 
 pub trait ScreenCapturer: Send {
     fn next_frame(&mut self) -> anyhow::Result<Yuv420pFrame>;
-    fn backend_label(&self) -> &'static str;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,151 +88,115 @@ impl CapturePreset {
             Self::Fhd1080p60 => 22_000,
         }
     }
-
-    fn to_scap_resolution(self) -> Resolution {
-        match self {
-            Self::Hd720p60 => Resolution::_720p,
-            Self::Fhd1080p60 => Resolution::_1080p,
-        }
-    }
 }
 
-/// Real OS screen capturer powered by `scap` (ScreenCaptureKit / WGC / PipeWire).
+/// Real OS screen capturer powered by `xcap::VideoRecorder`.
 pub struct NativeScreenCapturer {
-    capturer: Capturer,
+    recorder: VideoRecorder,
+    receiver: FrameReceiver,
+    pool: FrameBufferPool,
+    max_width: u32,
+    max_height: u32,
     frame_id: u64,
+    last_frame: Option<Yuv420pFrame>,
 }
 
-// SAFETY: `Capturer` owns its internal engine handle and mpsc receiver, and is accessed exclusively
-// from a dedicated capture blocking thread via `&mut self`.
+// SAFETY: `NativeScreenCapturer` owns its `VideoRecorder` and `FrameReceiver`, and is accessed
+// exclusively from the single dedicated capture-encode thread via `&mut self`.
 unsafe impl Send for NativeScreenCapturer {}
 
 impl NativeScreenCapturer {
     pub fn try_new(preset: CapturePreset) -> anyhow::Result<Self> {
-        if !scap::is_supported() {
-            anyhow::bail!("OS screen capture is not supported on this platform");
-        }
-        if !scap::has_permission() && !scap::request_permission() {
-            anyhow::bail!("screen recording permission not granted");
-        }
+        let monitors = Monitor::all()?;
+        let monitor = monitors
+            .iter()
+            .find(|m| m.is_primary().unwrap_or(false))
+            .or_else(|| monitors.first())
+            .ok_or_else(|| anyhow::anyhow!("no display monitor found"))?;
 
-        // On macOS ScreenCaptureKit, `YUVFrame` outputs hardware NV12 directly without CPU RGB conversion.
-        // On Windows/Linux, `BGRAFrame` is universally supported by WGC and PipeWire.
-        let output_type = if cfg!(target_os = "macos") {
-            FrameType::YUVFrame
-        } else {
-            FrameType::BGRAFrame
+        let pool = FrameBufferPool::new(3);
+        let (max_width, max_height) = preset.dimensions();
+
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let (recorder, receiver) = {
+            use xcap::{OutputSize, VideoRecorderOptions};
+            let opts = VideoRecorderOptions {
+                fps: u32::from(preset.fps()),
+                captures_cursor: true,
+                excludes_own_windows: false,
+                output_size: OutputSize::Logical,
+                channel_capacity: Some(1),
+                buffer_pool: Some(pool.clone()),
+                ..VideoRecorderOptions::default()
+            };
+            monitor.video_recorder_with_options(opts)?
         };
 
-        let options = Options {
-            fps: u32::from(preset.fps()),
-            show_cursor: true,
-            show_highlight: false,
-            output_type,
-            output_resolution: preset.to_scap_resolution(),
-            captures_audio: false,
-            ..Default::default()
-        };
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let (recorder, receiver) = monitor.video_recorder()?;
 
-        let mut capturer = Capturer::build(options)?;
-        capturer.start_capture();
+        recorder.start()?;
         info!("Started native OS screen capturer ({preset:?})");
 
         Ok(Self {
-            capturer,
+            recorder,
+            receiver,
+            pool,
+            max_width,
+            max_height,
             frame_id: 0,
+            last_frame: None,
         })
     }
 }
 
 impl Drop for NativeScreenCapturer {
     fn drop(&mut self) {
-        self.capturer.stop_capture();
+        let _ = self.recorder.stop();
     }
 }
 
 impl ScreenCapturer for NativeScreenCapturer {
-    fn backend_label(&self) -> &'static str {
-        if cfg!(target_os = "macos") {
-            "ScreenCaptureKit"
-        } else if cfg!(target_os = "windows") {
-            "Windows.Graphics.Capture"
-        } else {
-            "PipeWire"
-        }
-    }
-
     fn next_frame(&mut self) -> anyhow::Result<Yuv420pFrame> {
-        let video = loop {
-            match self.capturer.get_next_frame()? {
-                Frame::Video(v) => break v,
-                Frame::Audio(_) => continue,
+        // Wait briefly for a fresh frame from the compositor; if the desktop is completely static
+        // (ScreenCaptureKit / DXGI suppress duplicate static frames), re-emit the latest frame so
+        // late-joining clients or packet-loss recovery still receive steady frames.
+        match self.receiver.recv_timeout(Duration::from_millis(32)) {
+            Ok(raw_frame) => {
+                self.frame_id += 1;
+                let ts = now_micros();
+                let yuv = rgba_to_scaled_yuv420p(
+                    self.frame_id,
+                    ts,
+                    raw_frame.width,
+                    raw_frame.height,
+                    &raw_frame.raw,
+                    self.max_width,
+                    self.max_height,
+                );
+                self.pool.recycle(raw_frame.raw);
+                self.last_frame = Some(yuv.clone());
+                Ok(yuv)
             }
-        };
-
-        self.frame_id += 1;
-        let ts = now_micros();
-
-        match video {
-            VideoFrame::YUVFrame(nv12) => Ok(nv12_to_yuv420p(self.frame_id, ts, &nv12)),
-            VideoFrame::BGRA(f) => Ok(bgra_like_to_yuv420p(
-                self.frame_id,
-                ts,
-                f.width as u32,
-                f.height as u32,
-                &f.data,
-                4,
-                true,
-            )),
-            VideoFrame::BGRx(f) => Ok(bgra_like_to_yuv420p(
-                self.frame_id,
-                ts,
-                f.width as u32,
-                f.height as u32,
-                &f.data,
-                4,
-                true,
-            )),
-            VideoFrame::BGR0(f) => Ok(bgra_like_to_yuv420p(
-                self.frame_id,
-                ts,
-                f.width as u32,
-                f.height as u32,
-                &f.data,
-                3,
-                true,
-            )),
-            VideoFrame::RGBx(f) => Ok(bgra_like_to_yuv420p(
-                self.frame_id,
-                ts,
-                f.width as u32,
-                f.height as u32,
-                &f.data,
-                4,
-                false,
-            )),
-            VideoFrame::RGB(f) => Ok(bgra_like_to_yuv420p(
-                self.frame_id,
-                ts,
-                f.width as u32,
-                f.height as u32,
-                &f.data,
-                3,
-                false,
-            )),
-            VideoFrame::XBGR(f) => Ok(xbgr_to_yuv420p(
-                self.frame_id,
-                ts,
-                f.width as u32,
-                f.height as u32,
-                &f.data,
-            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(mut cached) = self.last_frame.clone() {
+                    self.frame_id += 1;
+                    cached.frame_id = self.frame_id;
+                    cached.capture_timestamp_us = now_micros();
+                    Ok(cached)
+                } else {
+                    anyhow::bail!("waiting for initial screen frame")
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                anyhow::bail!("screen capture stream disconnected")
+            }
         }
     }
 }
 
 /// Opens the native OS screen capturer, falling back gracefully to `SyntheticTestCapturer`
-/// if screen capture permissions are unavailable (e.g. headless CI).
+/// if screen capture permissions or a display server are unavailable (e.g. headless CI).
 pub fn open_best_capturer(preset: CapturePreset) -> Box<dyn ScreenCapturer> {
     match NativeScreenCapturer::try_new(preset) {
         Ok(native) => Box::new(native),
@@ -247,78 +210,52 @@ pub fn open_best_capturer(preset: CapturePreset) -> Box<dyn ScreenCapturer> {
     }
 }
 
-/// Unpacks a strided NV12 (`Y` plane + interleaved `UV` plane) frame into planar I420 (`Y`, `U`, `V`).
-pub fn nv12_to_yuv420p(frame_id: u64, capture_timestamp_us: u64, nv12: &YUVFrame) -> Yuv420pFrame {
-    let w = (nv12.width.max(2) as usize) & !1;
-    let h = (nv12.height.max(2) as usize) & !1;
-    let y_stride = nv12.luminance_stride.max(w as i32) as usize;
-    let uv_stride = nv12.chrominance_stride.max(w as i32) as usize;
-    let uv_w = w / 2;
-    let uv_h = h / 2;
-
-    let mut y_plane = vec![16u8; w * h];
-    let mut u_plane = vec![128u8; uv_w * uv_h];
-    let mut v_plane = vec![128u8; uv_w * uv_h];
-
-    for row in 0..h {
-        let src_start = row * y_stride;
-        let src_end = src_start + w;
-        if src_end <= nv12.luminance_bytes.len() {
-            y_plane[row * w..(row + 1) * w]
-                .copy_from_slice(&nv12.luminance_bytes[src_start..src_end]);
-        }
-    }
-
-    for row in 0..uv_h {
-        let src_start = row * uv_stride;
-        let src_end = src_start + uv_w * 2;
-        if src_end <= nv12.chrominance_bytes.len() {
-            let uv_row = &nv12.chrominance_bytes[src_start..src_end];
-            let dst_base = row * uv_w;
-            for col in 0..uv_w {
-                u_plane[dst_base + col] = uv_row[col * 2];
-                v_plane[dst_base + col] = uv_row[col * 2 + 1];
-            }
-        }
-    }
-
-    Yuv420pFrame {
-        frame_id,
-        capture_timestamp_us,
-        width: w as u32,
-        height: h as u32,
-        y_plane,
-        u_plane,
-        v_plane,
-    }
+/// Computes even target `(dst_w, dst_h)` fitting inside `(max_w, max_h)` while preserving aspect ratio.
+fn compute_scaled_even_dimensions(
+    src_w: u32,
+    src_h: u32,
+    max_w: u32,
+    max_h: u32,
+) -> (usize, usize) {
+    let sw = src_w.max(2) as f64;
+    let sh = src_h.max(2) as f64;
+    let scale = (max_w.max(2) as f64 / sw)
+        .min(max_h.max(2) as f64 / sh)
+        .min(1.0);
+    let dw = (((sw * scale).round() as usize).max(2)) & !1;
+    let dh = (((sh * scale).round() as usize).max(2)) & !1;
+    (dw, dh)
 }
 
-/// Fast fixed-point BT.709 BGRA/BGR/RGBA/RGB -> Planar YUV420P converter (2x2 chroma subsampling).
-pub fn bgra_like_to_yuv420p(
+/// Fast single-pass nearest/box-sampled RGBA -> BT.709 Planar YUV420P converter.
+/// Converts only the target output pixels (`dst_w * dst_h`), avoiding full-4K intermediate buffers.
+pub fn rgba_to_scaled_yuv420p(
     frame_id: u64,
     capture_timestamp_us: u64,
-    raw_width: u32,
-    raw_height: u32,
-    data: &[u8],
-    bpp: usize,
-    bgr_order: bool,
+    src_width: u32,
+    src_height: u32,
+    rgba: &[u8],
+    max_width: u32,
+    max_height: u32,
 ) -> Yuv420pFrame {
-    let w = (raw_width.max(2) as usize) & !1;
-    let h = (raw_height.max(2) as usize) & !1;
-    let row_bytes = (raw_width as usize) * bpp;
-    let uv_w = w / 2;
-    let uv_h = h / 2;
+    let (dst_w, dst_h) =
+        compute_scaled_even_dimensions(src_width, src_height, max_width, max_height);
+    let uv_w = dst_w / 2;
+    let uv_h = dst_h / 2;
 
-    let mut y_plane = vec![16u8; w * h];
+    let mut y_plane = vec![16u8; dst_w * dst_h];
     let mut u_plane = vec![128u8; uv_w * uv_h];
     let mut v_plane = vec![128u8; uv_w * uv_h];
 
-    if data.len() < h * row_bytes {
+    let src_w = src_width as usize;
+    let src_h = src_height as usize;
+    let row_bytes = src_w.saturating_mul(4);
+    if src_w < 2 || src_h < 2 || rgba.len() < src_h.saturating_mul(row_bytes) {
         return Yuv420pFrame {
             frame_id,
             capture_timestamp_us,
-            width: w as u32,
-            height: h as u32,
+            width: dst_w as u32,
+            height: dst_h as u32,
             y_plane,
             u_plane,
             v_plane,
@@ -326,39 +263,40 @@ pub fn bgra_like_to_yuv420p(
     }
 
     #[inline(always)]
-    fn rgb_at(px: &[u8], bgr: bool) -> (i32, i32, i32) {
-        if bgr {
-            (i32::from(px[2]), i32::from(px[1]), i32::from(px[0]))
-        } else {
-            (i32::from(px[0]), i32::from(px[1]), i32::from(px[2]))
-        }
-    }
-
-    #[inline(always)]
     fn bt709_y(r: i32, g: i32, b: i32) -> u8 {
         (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).clamp(16, 235) as u8
     }
 
+    // Precompute source X column offsets to avoid per-pixel division in the inner loop.
+    let x_lut: Vec<usize> = (0..dst_w)
+        .map(|dx| ((dx * src_w) / dst_w).min(src_w - 1) * 4)
+        .collect();
+
     for y2 in 0..uv_h {
-        let r0 = (y2 * 2) * row_bytes;
-        let r1 = (y2 * 2 + 1) * row_bytes;
-        let y_out0 = (y2 * 2) * w;
-        let y_out1 = (y2 * 2 + 1) * w;
-        let uv_out = y2 * uv_w;
+        let sy0 = (((y2 * 2) * src_h) / dst_h).min(src_h - 1) * row_bytes;
+        let sy1 = (((y2 * 2 + 1) * src_h) / dst_h).min(src_h - 1) * row_bytes;
+        let dy0 = (y2 * 2) * dst_w;
+        let dy1 = (y2 * 2 + 1) * dst_w;
+        let duv = y2 * uv_w;
 
         for x2 in 0..uv_w {
-            let c0 = (x2 * 2) * bpp;
-            let c1 = (x2 * 2 + 1) * bpp;
+            let sx0 = x_lut[x2 * 2];
+            let sx1 = x_lut[x2 * 2 + 1];
 
-            let (r00, g00, b00) = rgb_at(&data[r0 + c0..], bgr_order);
-            let (r01, g01, b01) = rgb_at(&data[r0 + c1..], bgr_order);
-            let (r10, g10, b10) = rgb_at(&data[r1 + c0..], bgr_order);
-            let (r11, g11, b11) = rgb_at(&data[r1 + c1..], bgr_order);
+            let p00 = &rgba[sy0 + sx0..sy0 + sx0 + 3];
+            let p01 = &rgba[sy0 + sx1..sy0 + sx1 + 3];
+            let p10 = &rgba[sy1 + sx0..sy1 + sx0 + 3];
+            let p11 = &rgba[sy1 + sx1..sy1 + sx1 + 3];
 
-            y_plane[y_out0 + x2 * 2] = bt709_y(r00, g00, b00);
-            y_plane[y_out0 + x2 * 2 + 1] = bt709_y(r01, g01, b01);
-            y_plane[y_out1 + x2 * 2] = bt709_y(r10, g10, b10);
-            y_plane[y_out1 + x2 * 2 + 1] = bt709_y(r11, g11, b11);
+            let (r00, g00, b00) = (i32::from(p00[0]), i32::from(p00[1]), i32::from(p00[2]));
+            let (r01, g01, b01) = (i32::from(p01[0]), i32::from(p01[1]), i32::from(p01[2]));
+            let (r10, g10, b10) = (i32::from(p10[0]), i32::from(p10[1]), i32::from(p10[2]));
+            let (r11, g11, b11) = (i32::from(p11[0]), i32::from(p11[1]), i32::from(p11[2]));
+
+            y_plane[dy0 + x2 * 2] = bt709_y(r00, g00, b00);
+            y_plane[dy0 + x2 * 2 + 1] = bt709_y(r01, g01, b01);
+            y_plane[dy1 + x2 * 2] = bt709_y(r10, g10, b10);
+            y_plane[dy1 + x2 * 2 + 1] = bt709_y(r11, g11, b11);
 
             let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
             let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
@@ -366,54 +304,23 @@ pub fn bgra_like_to_yuv420p(
 
             let u = (((-26 * r_avg - 86 * g_avg + 112 * b_avg + 128) >> 8) + 128).clamp(16, 240);
             let v = (((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128).clamp(16, 240);
-            u_plane[uv_out + x2] = u as u8;
-            v_plane[uv_out + x2] = v as u8;
+            u_plane[duv + x2] = u as u8;
+            v_plane[duv + x2] = v as u8;
         }
     }
 
     Yuv420pFrame {
         frame_id,
         capture_timestamp_us,
-        width: w as u32,
-        height: h as u32,
+        width: dst_w as u32,
+        height: dst_h as u32,
         y_plane,
         u_plane,
         v_plane,
     }
 }
 
-fn xbgr_to_yuv420p(
-    frame_id: u64,
-    capture_timestamp_us: u64,
-    raw_width: u32,
-    raw_height: u32,
-    data: &[u8],
-) -> Yuv420pFrame {
-    // XBGR stores [X, B, G, R] per pixel; shifting slice by 1 byte treats each pixel as [B, G, R, _].
-    if data.len() > 1 {
-        bgra_like_to_yuv420p(
-            frame_id,
-            capture_timestamp_us,
-            raw_width,
-            raw_height,
-            &data[1..],
-            4,
-            true,
-        )
-    } else {
-        bgra_like_to_yuv420p(
-            frame_id,
-            capture_timestamp_us,
-            raw_width,
-            raw_height,
-            data,
-            4,
-            true,
-        )
-    }
-}
-
-/// Animated synthetic YUV420P test source used for unit tests and fallback when screen permissions are denied.
+/// Animated synthetic YUV420P test source used for unit tests and headless fallback.
 pub struct SyntheticTestCapturer {
     width: u32,
     height: u32,
@@ -431,10 +338,6 @@ impl SyntheticTestCapturer {
 }
 
 impl ScreenCapturer for SyntheticTestCapturer {
-    fn backend_label(&self) -> &'static str {
-        "SyntheticTest"
-    }
-
     fn next_frame(&mut self) -> anyhow::Result<Yuv420pFrame> {
         self.frame_id += 1;
         let now_us = now_micros();
@@ -487,15 +390,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bgra_to_yuv420p_dimensions_and_planes() {
-        let width = 64u32;
-        let height = 36u32;
-        let bgra = vec![180u8; (width * height * 4) as usize];
-        let yuv = bgra_like_to_yuv420p(1, 1000, width, height, &bgra, 4, true);
-        assert_eq!(yuv.width, width);
-        assert_eq!(yuv.height, height);
-        assert_eq!(yuv.y_plane.len(), (width * height) as usize);
-        assert_eq!(yuv.u_plane.len(), ((width / 2) * (height / 2)) as usize);
-        assert_eq!(yuv.v_plane.len(), ((width / 2) * (height / 2)) as usize);
+    fn rgba_to_scaled_yuv420p_downscales_and_packs_planes() {
+        let src_w = 2560u32;
+        let src_h = 1440u32;
+        let rgba = vec![180u8; (src_w * src_h * 4) as usize];
+        let yuv = rgba_to_scaled_yuv420p(1, 1000, src_w, src_h, &rgba, 1280, 720);
+        assert_eq!(yuv.width, 1280);
+        assert_eq!(yuv.height, 720);
+        assert_eq!(yuv.y_plane.len(), 1280 * 720);
+        assert_eq!(yuv.u_plane.len(), 640 * 360);
+        assert_eq!(yuv.v_plane.len(), 640 * 360);
     }
 }

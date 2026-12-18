@@ -65,10 +65,13 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get install -y \
             pkg-config \
+            clang \
             libclang-dev \
             libdbus-1-dev \
+            libegl-dev \
+            libgbm-dev \
             libpipewire-0.3-dev \
             libudev-dev \
             libx11-dev \
@@ -76,6 +79,7 @@ jobs:
             libxrandr-dev \
             libxi-dev \
             libxcb1-dev \
+            libxcb-shm0-dev \
             libxkbcommon-dev \
             libwayland-dev \
             libvulkan-dev
