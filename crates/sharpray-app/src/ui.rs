@@ -1,31 +1,36 @@
-//! Declarative `iced` UI views for Sharpray with live i18n localization (`Locale::Ja` / `Locale::En`).
+//! Product UI views for Sharpray.
+//!
+//! Designed around two clear user tasks—Joining a friend's screen or Sharing your own—
+//! with clear button hierarchy, native controls, and zero internal technical noise.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
+use iced_core::alignment::Horizontal;
 use iced_core::{Alignment, Background, Border, Color, Element, Length, Theme};
 use iced_wgpu::Renderer;
-use iced_widget::{button, column, container, row, scrollable, space, text, text_input};
+use iced_widget::{
+    button, column, container, row, rule, scrollable, space, text, text_input, toggler,
+};
 use sharpray_capture::CapturePreset;
 use sharpray_discovery::DiscoveredHost;
 use sharpray_input::VirtualPadBackend;
 use sharpray_net::{ClientTelemetry, ConnectedClientInfo};
-use sharpray_protocol::{DEFAULT_QUIC_PORT, GamepadState, PeerOs, buttons};
+use sharpray_protocol::DEFAULT_QUIC_PORT;
 
-use crate::i18n::{Locale, StatusBanner};
+use crate::i18n::{Locale, UiNotice};
 
 pub type UiElement<'a> = Element<'a, Message, Theme, Renderer>;
 
-/// Bounding area (logical pixels from top-left) reserved for the overlay HUD so clicks on HUD buttons
-/// are not forwarded as remote mouse clicks to the host game.
-pub const HUD_SAFE_RECT_WIDTH: f32 = 820.0;
-pub const HUD_SAFE_RECT_HEIGHT: f32 = 128.0;
+/// Top-left safe zone where clicks interact with the overlay bar instead of forwarding to the host.
+pub const HUD_SAFE_RECT_WIDTH: f32 = 740.0;
+pub const HUD_SAFE_RECT_HEIGHT: f32 = 76.0;
 
 #[derive(Debug, Clone)]
 pub enum Message {
     ToggleLanguage,
     SelectCapturePreset(CapturePreset),
-    ToggleHostAllowMouseKeyboard,
+    SetHostAllowMouseKeyboard(bool),
     StartHosting,
     StopHosting,
     ManualAddressChanged(String),
@@ -33,14 +38,12 @@ pub enum Message {
     ConnectDiscovered(SocketAddr),
     DisconnectStream,
     ToggleOverlayHud,
-    ToggleClientSendMouseKeyboard,
+    SetClientSendMouseKeyboard(bool),
 }
 
 #[derive(Debug, Clone)]
 pub struct ActiveStreamInfo {
     pub host_name: String,
-    pub host_os: PeerOs,
-    pub host_virtual_pad: bool,
     pub assigned_player_slot: Option<u8>,
     pub telemetry: ClientTelemetry,
     pub overlay_visible: bool,
@@ -51,27 +54,36 @@ pub struct AppUiState {
     pub locale: Locale,
     pub machine_name: String,
     pub local_lan_ip: String,
-    pub present_mode_label: String,
-    pub status_banner: StatusBanner,
+    pub notice: UiNotice,
 
     // Discovery & Client
     pub discovered_hosts: BTreeMap<String, DiscoveredHost>,
     pub manual_addr_input: String,
     pub active_stream: Option<ActiveStreamInfo>,
 
-    // Local Physical Gamepad
+    // Local Physical Controller
     pub local_controller_name: Option<String>,
-    pub local_gamepad_state: GamepadState,
 
     // Host State
     pub capture_preset: CapturePreset,
     pub host_allow_mouse_keyboard: bool,
     pub hosting_addr: Option<SocketAddr>,
-    pub host_pipeline_summary: String,
     pub virtual_pad_backend: VirtualPadBackend,
     pub connected_clients: BTreeMap<u64, ConnectedClientInfo>,
-    pub host_slot_inputs: BTreeMap<u8, GamepadState>,
 }
+
+// Neutral dark product palette
+const BG_SURFACE: Color = Color::from_rgb(0.102, 0.114, 0.145);
+const BG_ELEVATED: Color = Color::from_rgb(0.137, 0.153, 0.192);
+const BORDER_SUBTLE: Color = Color::from_rgb(0.20, 0.224, 0.278);
+const TEXT_PRIMARY: Color = Color::from_rgb(0.95, 0.96, 0.98);
+const TEXT_SECONDARY: Color = Color::from_rgb(0.62, 0.66, 0.73);
+const TEXT_MUTED: Color = Color::from_rgb(0.47, 0.51, 0.58);
+const ACCENT: Color = Color::from_rgb(0.25, 0.52, 0.96);
+const ACCENT_HOVER: Color = Color::from_rgb(0.33, 0.58, 0.98);
+const DANGER: Color = Color::from_rgb(0.82, 0.26, 0.28);
+const DANGER_HOVER: Color = Color::from_rgb(0.88, 0.33, 0.35);
+const SUCCESS_TEXT: Color = Color::from_rgb(0.34, 0.84, 0.58);
 
 impl AppUiState {
     pub fn new(
@@ -84,20 +96,16 @@ impl AppUiState {
             locale,
             machine_name,
             local_lan_ip,
-            present_mode_label: "Auto".into(),
-            status_banner: StatusBanner::Ready,
+            notice: UiNotice::None,
             discovered_hosts: BTreeMap::new(),
             manual_addr_input: format!("127.0.0.1:{DEFAULT_QUIC_PORT}"),
             active_stream: None,
             local_controller_name: None,
-            local_gamepad_state: GamepadState::default(),
             capture_preset: CapturePreset::Hd720p60,
             host_allow_mouse_keyboard: true,
             hosting_addr: None,
-            host_pipeline_summary: "H.264".into(),
             virtual_pad_backend,
             connected_clients: BTreeMap::new(),
-            host_slot_inputs: BTreeMap::new(),
         }
     }
 
@@ -111,11 +119,13 @@ impl AppUiState {
 
     fn view_stream_overlay<'a>(&'a self, stream: &'a ActiveStreamInfo) -> UiElement<'a> {
         let tr = self.locale;
+
         if !stream.overlay_visible {
             return container(
-                button(text(tr.hud_show_button()).size(12))
+                button(text(tr.hud_menu_chip()).size(12))
                     .on_press(Message::ToggleOverlayHud)
-                    .padding([4, 8]),
+                    .padding([5, 10])
+                    .style(ghost_overlay_button),
             )
             .padding(12)
             .width(Length::Fill)
@@ -123,68 +133,56 @@ impl AppUiState {
             .into();
         }
 
-        let slot_badge =
-            tr.player_slot_badge(stream.assigned_player_slot, stream.host_virtual_pad);
-        let pad_summary = format_gamepad_compact(&self.local_gamepad_state);
+        let player_tag = tr.player_number(stream.assigned_player_slot);
+        let stats_text = if stream.telemetry.frames_received > 0 {
+            format!(
+                "{:.0} fps · {:.0} ms",
+                stream.telemetry.video_fps, stream.telemetry.rtt_ms
+            )
+        } else {
+            String::new()
+        };
 
-        let hud_card = container(
-            column![
-                row![
-                    text(format!("Sharpray  •  {}", stream.host_name)).size(15),
-                    text(format!("[{}]", stream.host_os.label()))
-                        .size(13)
-                        .color(Color::from_rgb(0.55, 0.78, 1.0)),
-                    text(slot_badge)
-                        .size(13)
-                        .color(Color::from_rgb(0.45, 0.95, 0.65)),
-                    space::horizontal(),
-                    button(text(tr.hud_km_toggle_button(stream.send_mouse_keyboard)).size(12))
-                        .on_press(Message::ToggleClientSendMouseKeyboard)
-                        .padding([4, 8]),
-                    button(text(tr.toggle_button_label()).size(12))
-                        .on_press(Message::ToggleLanguage)
-                        .padding([4, 8]),
-                    button(text(tr.hud_hide_button()).size(12))
-                        .on_press(Message::ToggleOverlayHud)
-                        .padding([4, 8]),
-                    button(text(tr.disconnect_button()).size(12))
-                        .on_press(Message::DisconnectStream)
-                        .padding([4, 10]),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                row![
-                    text(tr.hud_telemetry_line(
-                        stream.telemetry.video_fps,
-                        stream.telemetry.rtt_ms,
-                        stream.telemetry.host_encode_ms,
-                        stream.telemetry.client_decode_ms,
-                        stream.telemetry.dropped_frames,
-                    ))
-                    .size(12)
-                    .color(Color::from_rgb(0.82, 0.86, 0.92)),
-                ],
-                text(tr.hud_pad_line(self.local_controller_name.as_deref(), &pad_summary))
-                    .size(12)
-                    .color(Color::from_rgb(0.68, 0.74, 0.84)),
+        let bar = container(
+            row![
+                text(&stream.host_name).size(14).color(TEXT_PRIMARY),
+                container(text(player_tag).size(11).color(SUCCESS_TEXT))
+                    .padding([2, 7])
+                    .style(badge_container_style),
+                text(stats_text).size(12).color(TEXT_SECONDARY),
+                space::horizontal(),
+                toggler(stream.send_mouse_keyboard)
+                    .label(tr.hud_mouse_key_label())
+                    .on_toggle(Message::SetClientSendMouseKeyboard)
+                    .size(16.0)
+                    .text_size(12.0),
+                button(text(tr.hud_close_button()).size(12))
+                    .on_press(Message::ToggleOverlayHud)
+                    .padding([5, 10])
+                    .style(secondary_button),
+                button(text(tr.hud_leave_button()).size(12))
+                    .on_press(Message::DisconnectStream)
+                    .padding([5, 12])
+                    .style(danger_button),
             ]
-            .spacing(6),
+            .spacing(12)
+            .align_y(Alignment::Center),
         )
-        .padding(12)
-        .max_width(800)
+        .padding([10, 14])
+        .max_width(720)
         .style(|_theme| container::Style {
-            background: Some(Background::Color(Color::from_rgba(0.05, 0.07, 0.11, 0.86))),
+            background: Some(Background::Color(Color::from_rgba(0.08, 0.09, 0.12, 0.88))),
             border: Border {
-                color: Color::from_rgba(0.35, 0.55, 0.95, 0.45),
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
                 width: 1.0,
                 radius: 10.0.into(),
             },
-            text_color: Some(Color::WHITE),
+            text_color: Some(TEXT_PRIMARY),
             ..Default::default()
         });
 
-        container(hud_card)
-            .padding(16)
+        container(bar)
+            .padding(14)
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -193,326 +191,418 @@ impl AppUiState {
     fn view_lobby(&self) -> UiElement<'_> {
         let tr = self.locale;
 
-        let header = container(
-            row![
+        // Left Card: Join
+        let host_list_area: UiElement<'_> = if self.discovered_hosts.is_empty() {
+            container(
                 column![
-                    text("Sharpray").size(28),
-                    text(tr.app_subtitle())
-                        .size(13)
-                        .color(Color::from_rgb(0.62, 0.68, 0.78)),
+                    text(tr.empty_hosts_title()).size(15).color(TEXT_SECONDARY),
+                    text(tr.empty_hosts_hint()).size(12).color(TEXT_MUTED),
                 ]
-                .spacing(2),
-                space::horizontal(),
-                row![
-                    column![
-                        text(format!(
-                            "{} ({})  •  LAN {}",
-                            self.machine_name,
-                            PeerOs::current().label(),
-                            self.local_lan_ip
-                        ))
-                        .size(13),
-                        text(tr.swapchain_label(&self.present_mode_label))
-                            .size(12)
-                            .color(Color::from_rgb(0.45, 0.88, 0.68)),
-                    ]
-                    .align_x(Alignment::End)
-                    .spacing(2),
-                    button(text(tr.toggle_button_label()).size(13))
-                        .on_press(Message::ToggleLanguage)
-                        .padding([6, 12]),
-                ]
-                .spacing(14)
-                .align_y(Alignment::Center),
-            ]
-            .align_y(Alignment::Center),
-        )
-        .padding([16, 20])
-        .style(card_style);
-
-        // Left Pane: Join a LAN Host
-        let mut host_list = column![].spacing(8);
-        if self.discovered_hosts.is_empty() {
-            host_list = host_list.push(
-                text(tr.mdns_scanning_hint())
-                    .size(13)
-                    .color(Color::from_rgb(0.6, 0.65, 0.75)),
-            );
+                .spacing(6)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Alignment::Center)
+            .into()
         } else {
+            let mut list = column![].spacing(8);
             for host in self.discovered_hosts.values() {
-                let pad_badge = tr.virtual_pad_ready_badge(host.virtual_gamepad);
                 let addr_opt = host.preferred_socket_addr();
-                let addr_label = addr_opt
-                    .map(|a| a.to_string())
-                    .unwrap_or_else(|| "unresolved".into());
-
-                let mut connect_btn =
-                    button(text(tr.connect_button()).size(13)).padding([6, 14]);
+                let mut join_btn = button(text(tr.join_button()).size(13))
+                    .padding([7, 16])
+                    .style(primary_button);
                 if let Some(addr) = addr_opt {
-                    connect_btn = connect_btn.on_press(Message::ConnectDiscovered(addr));
+                    join_btn = join_btn.on_press(Message::ConnectDiscovered(addr));
                 }
 
-                host_list = host_list.push(
+                list = list.push(
                     container(
                         row![
                             column![
-                                text(format!("{}  [{}]", host.display_name, host.os.label()))
-                                    .size(15),
+                                text(&host.display_name).size(15).color(TEXT_PRIMARY),
                                 text(format!(
-                                    "{addr_label}  •  {pad_badge}  •  {}",
+                                    "{} · {}",
+                                    host.os.label(),
                                     tr.players_count(host.active_players, host.max_players)
                                 ))
                                 .size(12)
-                                .color(Color::from_rgb(0.65, 0.72, 0.82)),
+                                .color(TEXT_SECONDARY),
                             ]
-                            .spacing(3),
+                            .spacing(2),
                             space::horizontal(),
-                            connect_btn,
+                            join_btn,
                         ]
                         .align_y(Alignment::Center),
                     )
-                    .padding(12)
-                    .style(subcard_style),
+                    .padding([12, 14])
+                    .style(elevated_row_style),
                 );
             }
-        }
-
-        let join_panel = container(
-            column![
-                text(tr.join_section_title()).size(19),
-                text(tr.join_section_subtitle())
-                    .size(12)
-                    .color(Color::from_rgb(0.62, 0.68, 0.78)),
-                scrollable(host_list).height(Length::Fill),
-                row![
-                    text_input(tr.manual_addr_placeholder(), &self.manual_addr_input)
-                        .on_input(Message::ManualAddressChanged)
-                        .on_submit(Message::ConnectManual)
-                        .padding(8)
-                        .size(14),
-                    button(text(tr.direct_connect_button()).size(14))
-                        .on_press(Message::ConnectManual)
-                        .padding([8, 16]),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            ]
-            .spacing(12),
-        )
-        .padding(18)
-        .width(Length::FillPortion(1))
-        .height(Length::Fill)
-        .style(card_style);
-
-        // Right Pane: Host This Machine
-        let preset_controls = row![
-            button(
-                text(tr.preset_label(
-                    CapturePreset::Hd720p60,
-                    self.capture_preset == CapturePreset::Hd720p60
-                ))
-                .size(12)
-            )
-            .on_press(Message::SelectCapturePreset(CapturePreset::Hd720p60))
-            .padding([5, 10]),
-            button(
-                text(tr.preset_label(
-                    CapturePreset::Fhd1080p60,
-                    self.capture_preset == CapturePreset::Fhd1080p60
-                ))
-                .size(12)
-            )
-            .on_press(Message::SelectCapturePreset(CapturePreset::Fhd1080p60))
-            .padding([5, 10]),
-            space::horizontal(),
-            button(text(tr.allow_remote_km_button(self.host_allow_mouse_keyboard)).size(12))
-                .on_press(Message::ToggleHostAllowMouseKeyboard)
-                .padding([5, 10]),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        let host_action = if let Some(bound) = self.hosting_addr {
-            row![
-                text(tr.hosting_active_on(bound, &self.host_pipeline_summary))
-                    .size(14)
-                    .color(Color::from_rgb(0.45, 0.95, 0.65)),
-                space::horizontal(),
-                button(text(tr.stop_hosting_button()).size(14))
-                    .on_press(Message::StopHosting)
-                    .padding([8, 16]),
-            ]
-            .align_y(Alignment::Center)
-        } else {
-            row![
-                text(tr.not_hosting())
-                    .size(14)
-                    .color(Color::from_rgb(0.65, 0.7, 0.8)),
-                space::horizontal(),
-                button(text(tr.start_hosting_button()).size(14))
-                    .on_press(Message::StartHosting)
-                    .padding([8, 16]),
-            ]
-            .align_y(Alignment::Center)
+            scrollable(list).height(Length::Fill).into()
         };
 
-        let mut clients_col = column![].spacing(6);
-        if self.connected_clients.is_empty() {
-            clients_col = clients_col.push(
-                text(tr.no_clients_connected())
-                    .size(13)
-                    .color(Color::from_rgb(0.58, 0.64, 0.74)),
-            );
-        } else {
-            for client in self.connected_clients.values() {
-                let slot_str = tr.player_slot_badge(client.player_slot, true);
-                let pad_live = client
-                    .player_slot
-                    .and_then(|s| self.host_slot_inputs.get(&s))
-                    .map(format_gamepad_compact)
-                    .unwrap_or_else(|| tr.waiting_for_input().into());
-
-                clients_col = clients_col.push(
-                    container(
-                        column![
-                            text(format!(
-                                "{} ({}) — {} @ {}",
-                                client.name,
-                                client.os.label(),
-                                slot_str,
-                                client.addr
-                            ))
-                            .size(13),
-                            text(tr.input_prefix(&pad_live))
-                                .size(12)
-                                .color(Color::from_rgb(0.55, 0.82, 0.98)),
-                        ]
-                        .spacing(2),
-                    )
-                    .padding(10)
-                    .width(Length::Fill)
-                    .style(subcard_style),
-                );
-            }
-        }
-
-        let host_panel = container(
+        let join_card = container(
             column![
-                text(tr.host_section_title()).size(19),
-                text(tr.virtual_pad_backend_label(&self.virtual_pad_backend))
-                    .size(12)
-                    .color(Color::from_rgb(0.62, 0.68, 0.78)),
-                preset_controls,
-                container(host_action).padding(10).style(subcard_style),
-                text(tr.connected_players_heading()).size(14),
-                scrollable(clients_col).height(Length::Fill),
+                text(tr.join_heading()).size(18).color(TEXT_PRIMARY),
+                host_list_area,
+                rule::horizontal(1),
+                column![
+                    text(tr.direct_ip_label()).size(12).color(TEXT_SECONDARY),
+                    row![
+                        text_input(tr.manual_addr_placeholder(), &self.manual_addr_input)
+                            .on_input(Message::ManualAddressChanged)
+                            .on_submit(Message::ConnectManual)
+                            .padding([8, 10])
+                            .size(14),
+                        button(text(tr.connect_button()).size(13))
+                            .on_press(Message::ConnectManual)
+                            .padding([8, 16])
+                            .style(secondary_button),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(6),
             ]
-            .spacing(10),
+            .spacing(16),
         )
-        .padding(18)
+        .padding(22)
         .width(Length::FillPortion(1))
         .height(Length::Fill)
-        .style(card_style);
+        .style(surface_card_style);
 
-        let pad_compact = format_gamepad_compact(&self.local_gamepad_state);
-        let footer = container(
-            column![
-                row![
-                    text(tr.local_gamepad_footer(
-                        self.local_controller_name.as_deref(),
-                        &pad_compact
-                    ))
-                    .size(13),
-                    space::horizontal(),
-                    text(tr.format_status(&self.status_banner))
-                        .size(13)
-                        .color(Color::from_rgb(0.58, 0.82, 1.0)),
-                ]
-                .align_y(Alignment::Center),
-                text("OpenH264 Video Codec provided by Cisco Systems, Inc.")
-                    .size(10)
-                    .color(Color::from_rgb(0.42, 0.46, 0.54)),
+        // Right Card: Share Screen
+        let quality_picker = container(
+            row![
+                segment_button(
+                    tr.preset_short_label(CapturePreset::Hd720p60),
+                    self.capture_preset == CapturePreset::Hd720p60,
+                    Message::SelectCapturePreset(CapturePreset::Hd720p60),
+                ),
+                segment_button(
+                    tr.preset_short_label(CapturePreset::Fhd1080p60),
+                    self.capture_preset == CapturePreset::Fhd1080p60,
+                    Message::SelectCapturePreset(CapturePreset::Fhd1080p60),
+                ),
             ]
-            .spacing(3),
+            .spacing(4),
         )
-        .padding([10, 18])
-        .style(card_style);
+        .padding(3)
+        .style(segmented_track_style);
 
-        container(
-            column![
-                header,
-                row![join_panel, host_panel]
-                    .spacing(16)
-                    .height(Length::Fill),
-                footer,
+        let mut share_col = column![
+            text(tr.share_heading()).size(18).color(TEXT_PRIMARY),
+            row![
+                text(tr.quality_label()).size(14).color(TEXT_SECONDARY),
+                space::horizontal(),
+                quality_picker,
             ]
-            .spacing(12),
-        )
-        .padding(16)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-    }
-}
+            .align_y(Alignment::Center),
+            toggler(self.host_allow_mouse_keyboard)
+                .label(tr.allow_remote_km_label())
+                .on_toggle(Message::SetHostAllowMouseKeyboard)
+                .size(18.0)
+                .text_size(14.0),
+        ]
+        .spacing(16);
 
-fn format_gamepad_compact(s: &GamepadState) -> String {
-    let mut pressed = Vec::new();
-    for (mask, name) in [
-        (buttons::SOUTH, "A"),
-        (buttons::EAST, "B"),
-        (buttons::WEST, "X"),
-        (buttons::NORTH, "Y"),
-        (buttons::LEFT_BUMPER, "LB"),
-        (buttons::RIGHT_BUMPER, "RB"),
-        (buttons::START, "START"),
-        (buttons::SELECT, "SELECT"),
-        (buttons::DPAD_UP, "UP"),
-        (buttons::DPAD_DOWN, "DOWN"),
-        (buttons::DPAD_LEFT, "LEFT"),
-        (buttons::DPAD_RIGHT, "RIGHT"),
-    ] {
-        if s.is_pressed(mask) {
-            pressed.push(name);
+        if let Some(note) = tr.host_controller_note(&self.virtual_pad_backend) {
+            share_col = share_col.push(text(note).size(12).color(TEXT_MUTED));
         }
+
+        if let Some(bound) = self.hosting_addr {
+            share_col = share_col
+                .push(
+                    container(
+                        row![
+                            column![
+                                text(tr.sharing_badge()).size(13).color(SUCCESS_TEXT),
+                                text(tr.sharing_address_label(&self.local_lan_ip, bound.port()))
+                                    .size(12)
+                                    .color(TEXT_SECONDARY),
+                            ]
+                            .spacing(2),
+                            space::horizontal(),
+                            button(text(tr.stop_sharing_button()).size(13))
+                                .on_press(Message::StopHosting)
+                                .padding([8, 16])
+                                .style(danger_button),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([12, 14])
+                    .style(elevated_row_style),
+                )
+                .push(rule::horizontal(1))
+                .push(
+                    text(tr.participants_heading())
+                        .size(13)
+                        .color(TEXT_SECONDARY),
+                );
+
+            if self.connected_clients.is_empty() {
+                share_col = share_col.push(
+                    container(text(tr.no_participants()).size(13).color(TEXT_MUTED))
+                        .padding([12, 0]),
+                );
+            } else {
+                let mut guests = column![].spacing(6);
+                for client in self.connected_clients.values() {
+                    guests = guests.push(
+                        container(
+                            row![
+                                text(&client.name).size(14).color(TEXT_PRIMARY),
+                                space::horizontal(),
+                                container(
+                                    text(tr.player_number(client.player_slot))
+                                        .size(12)
+                                        .color(SUCCESS_TEXT),
+                                )
+                                .padding([2, 8])
+                                .style(badge_container_style),
+                            ]
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([9, 12])
+                        .style(elevated_row_style),
+                    );
+                }
+                share_col = share_col.push(scrollable(guests).height(Length::Fill));
+            }
+        } else {
+            share_col = share_col.push(space::vertical()).push(
+                button(
+                    container(text(tr.start_sharing_button()).size(15))
+                        .width(Length::Fill)
+                        .align_x(Horizontal::Center),
+                )
+                .on_press(Message::StartHosting)
+                .padding([11, 18])
+                .width(Length::Fill)
+                .style(primary_button),
+            );
+        }
+
+        let share_card = container(share_col)
+            .padding(22)
+            .width(Length::FillPortion(1))
+            .height(Length::Fill)
+            .style(surface_card_style);
+
+        let pad_color = if self.local_controller_name.is_some() {
+            TEXT_SECONDARY
+        } else {
+            TEXT_MUTED
+        };
+
+        let status_item: UiElement<'_> = if let Some(notice_msg) = tr.format_notice(&self.notice) {
+            let is_err = matches!(self.notice, UiNotice::InvalidAddress | UiNotice::Error(_));
+            let col = if is_err {
+                Color::from_rgb(0.96, 0.56, 0.56)
+            } else {
+                TEXT_SECONDARY
+            };
+            text(notice_msg).size(12).color(col).into()
+        } else {
+            text(tr.controller_status(self.local_controller_name.as_deref()))
+                .size(12)
+                .color(pad_color)
+                .into()
+        };
+
+        let bottom_bar = row![
+            status_item,
+            space::horizontal(),
+            button(text(tr.switch_language_label()).size(12))
+                .on_press(Message::ToggleLanguage)
+                .padding([4, 10])
+                .style(ghost_button),
+        ]
+        .align_y(Alignment::Center);
+
+        let root_col = column![
+            row![join_card, share_card].spacing(18).height(Length::Fill),
+            bottom_bar,
+        ]
+        .spacing(12);
+
+        container(root_col)
+            .padding([20, 22])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
-    let btns = if pressed.is_empty() {
-        "-".to_string()
-    } else {
-        pressed.join("+")
-    };
-    format!(
-        "Btn[{btns}]  LS({:+6},{:+6})  RS({:+6},{:+6})  LT:{:3} RT:{:3}",
-        s.left_stick_x,
-        s.left_stick_y,
-        s.right_stick_x,
-        s.right_stick_y,
-        s.left_trigger,
-        s.right_trigger
-    )
 }
 
-fn card_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(Color::from_rgb(0.08, 0.10, 0.15))),
+fn segment_button<'a>(label: &'a str, selected: bool, on_press: Message) -> UiElement<'a> {
+    button(text(label).size(12))
+        .on_press(on_press)
+        .padding([5, 12])
+        .style(move |_theme, status| {
+            if selected {
+                button::Style {
+                    background: Some(Background::Color(Color::from_rgb(0.22, 0.25, 0.32))),
+                    text_color: TEXT_PRIMARY,
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            } else {
+                let text_color = match status {
+                    button::Status::Hovered => TEXT_PRIMARY,
+                    _ => TEXT_SECONDARY,
+                };
+                button::Style {
+                    background: None,
+                    text_color,
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            }
+        })
+        .into()
+}
+
+fn primary_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered => ACCENT_HOVER,
+        button::Status::Disabled => Color::from_rgb(0.20, 0.24, 0.32),
+        _ => ACCENT,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: Color::WHITE,
         border: Border {
-            color: Color::from_rgb(0.18, 0.23, 0.33),
-            width: 1.0,
-            radius: 12.0.into(),
+            radius: 8.0.into(),
+            ..Default::default()
         },
-        text_color: Some(Color::from_rgb(0.93, 0.95, 0.98)),
         ..Default::default()
     }
 }
 
-fn subcard_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(Color::from_rgb(0.11, 0.14, 0.21))),
+fn secondary_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered => Color::from_rgb(0.21, 0.24, 0.30),
+        _ => Color::from_rgb(0.17, 0.19, 0.24),
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: TEXT_PRIMARY,
         border: Border {
-            color: Color::from_rgb(0.22, 0.28, 0.40),
+            color: BORDER_SUBTLE,
             width: 1.0,
             radius: 8.0.into(),
         },
-        text_color: Some(Color::from_rgb(0.93, 0.95, 0.98)),
+        ..Default::default()
+    }
+}
+
+fn danger_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered => DANGER_HOVER,
+        _ => DANGER,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: Color::WHITE,
+        border: Border {
+            radius: 8.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn ghost_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let (bg, fg) = match status {
+        button::Status::Hovered => (
+            Some(Background::Color(Color::from_rgb(0.15, 0.17, 0.22))),
+            TEXT_PRIMARY,
+        ),
+        _ => (None, TEXT_SECONDARY),
+    };
+    button::Style {
+        background: bg,
+        text_color: fg,
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 7.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+fn ghost_overlay_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let alpha = match status {
+        button::Status::Hovered => 0.85,
+        _ => 0.55,
+    };
+    button::Style {
+        background: Some(Background::Color(Color::from_rgba(0.08, 0.09, 0.12, alpha))),
+        text_color: TEXT_PRIMARY,
+        border: Border {
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+            width: 1.0,
+            radius: 7.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+fn surface_card_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_SURFACE)),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        text_color: Some(TEXT_PRIMARY),
+        ..Default::default()
+    }
+}
+
+fn elevated_row_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_ELEVATED)),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 9.0.into(),
+        },
+        text_color: Some(TEXT_PRIMARY),
+        ..Default::default()
+    }
+}
+
+fn segmented_track_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.075, 0.085, 0.11))),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+fn badge_container_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.20, 0.65, 0.42, 0.16))),
+        border: Border {
+            color: Color::from_rgba(0.30, 0.80, 0.55, 0.30),
+            width: 1.0,
+            radius: 6.0.into(),
+        },
         ..Default::default()
     }
 }

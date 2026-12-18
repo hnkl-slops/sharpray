@@ -1,7 +1,5 @@
-//! Internationalization (i18n) for Sharpray.
-//!
-//! Auto-detects the OS locale at startup (`ja*` -> Japanese, otherwise English)
-//! and supports instant zero-restart language switching in the UI.
+//! User-facing copy for Sharpray (Japanese & English).
+//! Kept plain, concise, and free of internal technical jargon.
 
 use std::net::SocketAddr;
 
@@ -16,27 +14,26 @@ pub enum Locale {
 
 impl Locale {
     pub fn detect() -> Self {
-        if let Ok(explicit) = std::env::var("SHARPRAY_LANG") {
-            if !explicit.trim().is_empty() {
-                return Self::from_tag(&explicit);
-            }
+        if let Ok(explicit) = std::env::var("SHARPRAY_LANG")
+            && !explicit.trim().is_empty()
+        {
+            return Self::from_tag(&explicit);
         }
         if let Some(tag) = sys_locale::get_locale() {
             return Self::from_tag(&tag);
         }
         for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-            if let Ok(val) = std::env::var(var) {
-                if !val.trim().is_empty() {
-                    return Self::from_tag(&val);
-                }
+            if let Ok(val) = std::env::var(var)
+                && !val.trim().is_empty()
+            {
+                return Self::from_tag(&val);
             }
         }
         Self::En
     }
 
     pub fn from_tag(tag: &str) -> Self {
-        let lower = tag.trim().to_ascii_lowercase();
-        if lower.starts_with("ja") {
+        if tag.trim().to_ascii_lowercase().starts_with("ja") {
             Self::Ja
         } else {
             Self::En
@@ -50,66 +47,74 @@ impl Locale {
         }
     }
 
-    pub fn toggle_button_label(self) -> &'static str {
+    /// Shows the target language to switch to (standard quiet header switch).
+    pub fn switch_language_label(self) -> &'static str {
         match self {
-            Self::Ja => "言語: 日本語",
-            Self::En => "Lang: EN",
+            Self::Ja => "English",
+            Self::En => "日本語",
         }
     }
 
-    pub fn app_subtitle(self) -> &'static str {
+    pub fn sharing_badge(self) -> &'static str {
         match self {
-            Self::Ja => "LAN内 ゲーム画面・コントローラー・マウス/キーボード共有",
-            Self::En => "LAN Game Screen, Controller & Mouse/Keyboard Sharing",
+            Self::Ja => "● 画面共有中",
+            Self::En => "● Sharing",
         }
     }
 
-    pub fn swapchain_label(self, mode: &str) -> String {
-        match self {
-            Self::Ja => format!("描画モード: {mode}"),
-            Self::En => format!("Display Mode: {mode}"),
+    pub fn controller_status(self, controller_name: Option<&str>) -> String {
+        match (self, controller_name) {
+            (Self::Ja, Some(name)) => format!("コントローラー: {name}"),
+            (Self::Ja, None) => "コントローラー未接続".into(),
+            (Self::En, Some(name)) => format!("Controller: {name}"),
+            (Self::En, None) => "No controller".into(),
         }
     }
 
-    pub fn join_section_title(self) -> &'static str {
+    pub fn join_heading(self) -> &'static str {
         match self {
-            Self::Ja => "LAN内のホストに接続",
-            Self::En => "Connect to LAN Host",
+            Self::Ja => "参加する",
+            Self::En => "Join",
         }
     }
 
-    pub fn join_section_subtitle(self) -> &'static str {
+    pub fn empty_hosts_title(self) -> &'static str {
         match self {
-            Self::Ja => "ワンクリック接続（PIN認証なし）",
-            Self::En => "One-click connection (no PIN required)",
+            Self::Ja => "共有中のPCを探しています",
+            Self::En => "Looking for shared PCs",
         }
     }
 
-    pub fn mdns_scanning_hint(self) -> &'static str {
+    pub fn empty_hosts_hint(self) -> &'static str {
         match self {
-            Self::Ja => {
-                "同じネットワーク内の配信中PCを探しています... 別PCで配信を開始するか、下のIP入力から直接接続できます。"
-            }
-            Self::En => {
-                "Looking for hosts on your LAN... Start hosting on another PC or connect by IP below."
-            }
-        }
-    }
-
-    pub fn virtual_pad_ready_badge(self, supported: bool) -> &'static str {
-        match (self, supported) {
-            (Self::Ja, true) => "パッド・マウス/キー対応",
-            (Self::Ja, false) => "画面・マウス/キー対応",
-            (Self::En, true) => "Gamepad + Mouse/Key",
-            (Self::En, false) => "Screen + Mouse/Key",
+            Self::Ja => "同じネットワーク内で画面共有を開始したPCがここに表示されます",
+            Self::En => "PCs sharing their screen on the same network will appear here",
         }
     }
 
     pub fn players_count(self, active: u8, max: u8) -> String {
         match self {
-            Self::Ja => format!("参加 {active}/{max}人"),
-            Self::En => format!("Players {active}/{max}"),
+            Self::Ja => format!("{active}/{max}人"),
+            Self::En => format!("{active}/{max} players"),
         }
+    }
+
+    pub fn join_button(self) -> &'static str {
+        match self {
+            Self::Ja => "参加",
+            Self::En => "Join",
+        }
+    }
+
+    pub fn direct_ip_label(self) -> &'static str {
+        match self {
+            Self::Ja => "アドレスを指定して参加",
+            Self::En => "Join by address",
+        }
+    }
+
+    pub fn manual_addr_placeholder(self) -> &'static str {
+        "192.168.0.10:47990"
     }
 
     pub fn connect_button(self) -> &'static str {
@@ -119,274 +124,149 @@ impl Locale {
         }
     }
 
-    pub fn direct_connect_button(self) -> &'static str {
+    pub fn share_heading(self) -> &'static str {
         match self {
-            Self::Ja => "IP指定で接続",
-            Self::En => "Direct Connect",
+            Self::Ja => "画面を共有する",
+            Self::En => "Share Screen",
         }
     }
 
-    pub fn manual_addr_placeholder(self) -> &'static str {
+    pub fn quality_label(self) -> &'static str {
         match self {
-            Self::Ja => "ホスト IP:Port (例: 192.168.1.10:47990)",
-            Self::En => "Host IP:Port (e.g. 192.168.1.10:47990)",
+            Self::Ja => "画質",
+            Self::En => "Quality",
         }
     }
 
-    pub fn host_section_title(self) -> &'static str {
+    pub fn preset_short_label(self, preset: CapturePreset) -> &'static str {
+        let _ = self;
+        match preset {
+            CapturePreset::Hd720p60 => "720p · 60fps",
+            CapturePreset::Fhd1080p60 => "1080p · 60fps",
+        }
+    }
+
+    pub fn allow_remote_km_label(self) -> &'static str {
         match self {
-            Self::Ja => "このPCから配信（ホスト）",
-            Self::En => "Host This PC",
+            Self::Ja => "参加者のマウス・キーボード操作を許可",
+            Self::En => "Allow guests to use mouse & keyboard",
         }
     }
 
-    pub fn preset_label(self, preset: CapturePreset, selected: bool) -> String {
-        let base = match preset {
-            CapturePreset::Hd720p60 => "720p 60fps",
-            CapturePreset::Fhd1080p60 => "1080p 60fps",
-        };
-        if selected {
-            format!("● {base}")
-        } else {
-            base.to_string()
-        }
-    }
-
-    pub fn allow_remote_km_button(self, allowed: bool) -> &'static str {
-        match (self, allowed) {
-            (Self::Ja, true) => "相手のマウス・キー操作: 許可中",
-            (Self::Ja, false) => "相手のマウス・キー操作: オフ",
-            (Self::En, true) => "Remote Mouse/Key: Allowed",
-            (Self::En, false) => "Remote Mouse/Key: Off",
-        }
-    }
-
-    pub fn virtual_pad_backend_label(self, backend: &VirtualPadBackend) -> String {
+    pub fn host_controller_note(self, backend: &VirtualPadBackend) -> Option<String> {
         match (self, backend) {
-            (Self::Ja, VirtualPadBackend::WindowsViGEm) => {
-                "コントローラー受信: Windows ViGEmBus (仮想 Xbox 360 パッド)".into()
-            }
-            (Self::En, VirtualPadBackend::WindowsViGEm) => {
-                "Controller Receiver: Windows ViGEmBus (Virtual Xbox 360 Pad)".into()
-            }
-            (Self::Ja, VirtualPadBackend::LinuxUinput) => {
-                "コントローラー受信: Linux uinput (/dev/uinput 仮想パッド)".into()
-            }
-            (Self::En, VirtualPadBackend::LinuxUinput) => {
-                "Controller Receiver: Linux uinput (/dev/uinput Virtual Pad)".into()
-            }
-            (Self::Ja, VirtualPadBackend::MacOsMonitorOnly) => {
-                "コントローラー受信: macOS ホスト非対応（画面配信＋マウス/キー操作は利用可能）"
-                    .into()
-            }
+            (_, VirtualPadBackend::WindowsViGEm | VirtualPadBackend::LinuxUinput) => None,
+            (Self::Ja, VirtualPadBackend::MacOsMonitorOnly) => Some(
+                "※ macOSでの画面共有は、参加者のコントローラー操作の受け取りには対応していません"
+                    .into(),
+            ),
             (Self::En, VirtualPadBackend::MacOsMonitorOnly) => {
-                "Controller Receiver: N/A on macOS host (Screen + Mouse/Key available)".into()
+                Some("Note: macOS hosts cannot receive guest controller input.".into())
             }
-            (Self::Ja, VirtualPadBackend::DriverUnavailable(err)) => {
-                format!("コントローラー受信ドライバ未検出: {err}")
+            (Self::Ja, VirtualPadBackend::DriverUnavailable(_)) => Some(
+                "※ 仮想コントローラーの準備ができていないため、コントローラー操作を受け取れません"
+                    .into(),
+            ),
+            (Self::En, VirtualPadBackend::DriverUnavailable(_)) => {
+                Some("Note: Virtual controller driver is not set up on this PC.".into())
             }
-            (Self::En, VirtualPadBackend::DriverUnavailable(err)) => {
-                format!("Controller driver unavailable: {err}")
-            }
         }
     }
 
-    pub fn hosting_active_on(self, addr: SocketAddr, codec_note: &str) -> String {
+    pub fn start_sharing_button(self) -> &'static str {
         match self {
-            Self::Ja => format!("配信中 (UDP {addr} • {codec_note})"),
-            Self::En => format!("Hosting on UDP {addr} ({codec_note})"),
+            Self::Ja => "画面共有を開始",
+            Self::En => "Start Sharing",
         }
     }
 
-    pub fn not_hosting(self) -> &'static str {
+    pub fn stop_sharing_button(self) -> &'static str {
         match self {
-            Self::Ja => "配信停止中",
-            Self::En => "Not hosting",
+            Self::Ja => "共有を停止",
+            Self::En => "Stop Sharing",
         }
     }
 
-    pub fn start_hosting_button(self) -> &'static str {
+    pub fn sharing_address_label(self, lan_ip: &str, port: u16) -> String {
         match self {
-            Self::Ja => "配信を開始",
-            Self::En => "Start Hosting",
+            Self::Ja => format!("接続先アドレス: {lan_ip}:{port}"),
+            Self::En => format!("Address: {lan_ip}:{port}"),
         }
     }
 
-    pub fn stop_hosting_button(self) -> &'static str {
+    pub fn participants_heading(self) -> &'static str {
         match self {
-            Self::Ja => "配信を停止",
-            Self::En => "Stop Hosting",
+            Self::Ja => "参加中のメンバー",
+            Self::En => "Participants",
         }
     }
 
-    pub fn connected_players_heading(self) -> &'static str {
+    pub fn no_participants(self) -> &'static str {
         match self {
-            Self::Ja => "接続中のゲスト＆入力モニター",
-            Self::En => "Connected Guests & Input Monitor",
+            Self::Ja => "まだ参加者はいません",
+            Self::En => "Waiting for participants",
         }
     }
 
-    pub fn no_clients_connected(self) -> &'static str {
-        match self {
-            Self::Ja => "まだ誰も接続していません。",
-            Self::En => "No guests connected yet.",
+    pub fn player_number(self, slot: Option<u8>) -> String {
+        match (self, slot) {
+            (_, Some(s)) => format!("{}P", s + 1),
+            (Self::Ja, None) => "観戦".into(),
+            (Self::En, None) => "Viewer".into(),
         }
     }
 
-    pub fn waiting_for_input(self) -> &'static str {
-        match self {
-            Self::Ja => "入力待機中...",
-            Self::En => "Waiting for input...",
-        }
-    }
-
-    pub fn input_prefix(self, summary: &str) -> String {
-        match self {
-            Self::Ja => format!("入力: {summary}"),
-            Self::En => format!("Input: {summary}"),
-        }
-    }
-
-    pub fn player_slot_badge(self, slot: Option<u8>, host_virtual_pad: bool) -> String {
-        match (self, slot, host_virtual_pad) {
-            (_, Some(s), true) => format!("Player {}", s + 1),
-            (Self::Ja, Some(s), false) => format!("Slot {} (パッドはモニターのみ)", s + 1),
-            (Self::En, Some(s), false) => format!("Slot {} (Pad Monitor Only)", s + 1),
-            (Self::Ja, None, _) => "視聴".into(),
-            (Self::En, None, _) => "Viewer".into(),
-        }
-    }
-
-    pub fn local_gamepad_footer(self, controller_name: Option<&str>, summary: &str) -> String {
-        match (self, controller_name) {
-            (Self::Ja, Some(name)) => format!("手元のパッド: {name}  |  {summary}"),
-            (Self::Ja, None) => format!("手元のパッド: 未接続  |  {summary}"),
-            (Self::En, Some(name)) => format!("Local Gamepad: {name}  |  {summary}"),
-            (Self::En, None) => format!("Local Gamepad: Not connected  |  {summary}"),
-        }
-    }
-
-    pub fn hud_show_button(self) -> &'static str {
+    pub fn hud_menu_chip(self) -> &'static str {
         match self {
             Self::Ja => "メニュー (F10)",
             Self::En => "Menu (F10)",
         }
     }
 
-    pub fn hud_hide_button(self) -> &'static str {
+    pub fn hud_close_button(self) -> &'static str {
         match self {
-            Self::Ja => "隠す (F10)",
-            Self::En => "Hide (F10)",
+            Self::Ja => "閉じる",
+            Self::En => "Close",
         }
     }
 
-    pub fn hud_km_toggle_button(self, enabled: bool) -> &'static str {
-        match (self, enabled) {
-            (Self::Ja, true) => "マウス・キー送信: ON (F9)",
-            (Self::Ja, false) => "マウス・キー送信: OFF (F9)",
-            (Self::En, true) => "Mouse/Key: ON (F9)",
-            (Self::En, false) => "Mouse/Key: OFF (F9)",
-        }
-    }
-
-    pub fn disconnect_button(self) -> &'static str {
+    pub fn hud_leave_button(self) -> &'static str {
         match self {
-            Self::Ja => "切断",
-            Self::En => "Disconnect",
+            Self::Ja => "退出",
+            Self::En => "Leave",
         }
     }
 
-    pub fn hud_telemetry_line(
-        self,
-        fps: f32,
-        rtt_ms: f32,
-        enc_ms: f32,
-        dec_ms: f32,
-        dropped: u64,
-    ) -> String {
+    pub fn hud_mouse_key_label(self) -> &'static str {
         match self {
-            Self::Ja => format!(
-                "FPS: {fps:.1}   通信RTT: {rtt_ms:.1} ms   エンコード: {enc_ms:.1} ms   デコード: {dec_ms:.1} ms   欠落: {dropped}"
-            ),
-            Self::En => format!(
-                "FPS: {fps:.1}   RTT: {rtt_ms:.1} ms   Encode: {enc_ms:.1} ms   Decode: {dec_ms:.1} ms   Dropped: {dropped}"
-            ),
+            Self::Ja => "マウス・キーボード操作 (F9)",
+            Self::En => "Mouse & Keyboard (F9)",
         }
     }
 
-    pub fn hud_pad_line(self, controller_name: Option<&str>, summary: &str) -> String {
-        match self {
-            Self::Ja => format!(
-                "パッド ({}) : {summary}",
-                controller_name.unwrap_or("未接続")
-            ),
-            Self::En => format!(
-                "Pad ({}) : {summary}",
-                controller_name.unwrap_or("None")
-            ),
-        }
-    }
-
-    pub fn format_status(self, banner: &StatusBanner) -> String {
-        match (self, banner) {
-            (Self::Ja, StatusBanner::Ready) => {
-                "準備完了 — 左の一覧から接続するか、右から配信を開始できます。".into()
+    pub fn format_notice(self, notice: &UiNotice) -> Option<String> {
+        match (self, notice) {
+            (_, UiNotice::None) => None,
+            (Self::Ja, UiNotice::Connecting(addr)) => Some(format!("{addr} に接続しています…")),
+            (Self::En, UiNotice::Connecting(addr)) => Some(format!("Connecting to {addr}…")),
+            (Self::Ja, UiNotice::InvalidAddress) => {
+                Some("アドレスは「192.168.0.10:47990」の形式で入力してください".into())
             }
-            (Self::En, StatusBanner::Ready) => {
-                "Ready — connect to a host on the left or start hosting on the right.".into()
+            (Self::En, UiNotice::InvalidAddress) => {
+                Some("Enter an address like 192.168.0.10:47990".into())
             }
-            (Self::Ja, StatusBanner::HostingLive { port }) => {
-                format!("UDP {port} で配信中（LAN内に自動公開中）")
-            }
-            (Self::En, StatusBanner::HostingLive { port }) => {
-                format!("Hosting on UDP {port} (visible on LAN)")
-            }
-            (Self::Ja, StatusBanner::StoppedHosting) => "配信を停止しました。".into(),
-            (Self::En, StatusBanner::StoppedHosting) => "Stopped hosting.".into(),
-            (Self::Ja, StatusBanner::HostBindFailed(err)) => format!("配信開始エラー: {err}"),
-            (Self::En, StatusBanner::HostBindFailed(err)) => format!("Failed to start host: {err}"),
-            (Self::Ja, StatusBanner::InvalidAddress { input, err }) => {
-                format!("IP:Port の形式が正しくありません '{input}': {err}")
-            }
-            (Self::En, StatusBanner::InvalidAddress { input, err }) => {
-                format!("Invalid IP:Port '{input}': {err}")
-            }
-            (Self::Ja, StatusBanner::Connecting(addr)) => format!("{addr} に接続中..."),
-            (Self::En, StatusBanner::Connecting(addr)) => format!("Connecting to {addr}..."),
-            (Self::Ja, StatusBanner::ConnectionFailed(err)) => format!("接続失敗: {err}"),
-            (Self::En, StatusBanner::ConnectionFailed(err)) => {
-                format!("Connection failed: {err}")
-            }
-            (Self::Ja, StatusBanner::ClientJoined { name, addr }) => {
-                format!("{name} が参加しました ({addr})")
-            }
-            (Self::En, StatusBanner::ClientJoined { name, addr }) => {
-                format!("{name} joined ({addr})")
-            }
-            (Self::Ja, StatusBanner::Disconnected) => "切断しました。".into(),
-            (Self::En, StatusBanner::Disconnected) => "Disconnected.".into(),
-            (Self::Ja, StatusBanner::StreamEnded(reason)) => {
-                format!("配信が終了しました: {reason}")
-            }
-            (Self::En, StatusBanner::StreamEnded(reason)) => {
-                format!("Stream ended: {reason}")
-            }
+            (Self::Ja, UiNotice::Error(msg)) => Some(msg.clone()),
+            (Self::En, UiNotice::Error(msg)) => Some(msg.clone()),
         }
     }
 }
 
-#[derive(Debug, Clone)]
-pub enum StatusBanner {
-    Ready,
-    HostingLive { port: u16 },
-    StoppedHosting,
-    HostBindFailed(String),
-    InvalidAddress { input: String, err: String },
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiNotice {
+    None,
     Connecting(SocketAddr),
-    ConnectionFailed(String),
-    ClientJoined { name: String, addr: SocketAddr },
-    Disconnected,
-    StreamEnded(String),
+    InvalidAddress,
+    Error(String),
 }
 
 #[cfg(test)]
@@ -402,10 +282,12 @@ mod tests {
     }
 
     #[test]
-    fn status_banner_switches_language_dynamically() {
-        let banner = StatusBanner::HostingLive { port: 47990 };
-        assert!(Locale::Ja.format_status(&banner).contains("47990"));
-        assert!(Locale::Ja.format_status(&banner).contains("配信中"));
-        assert!(Locale::En.format_status(&banner).contains("Hosting"));
+    fn idle_notice_is_hidden() {
+        assert_eq!(Locale::Ja.format_notice(&UiNotice::None), None);
+        assert!(
+            Locale::Ja
+                .format_notice(&UiNotice::InvalidAddress)
+                .is_some()
+        );
     }
 }

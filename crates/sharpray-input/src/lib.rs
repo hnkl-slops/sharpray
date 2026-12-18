@@ -6,7 +6,10 @@
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use enigo::{Axis as EnigoAxis, Button as EnigoButton, Coordinate, Direction, Enigo, Key as EnigoKey, Keyboard, Mouse, Settings};
+use enigo::{
+    Axis as EnigoAxis, Button as EnigoButton, Coordinate, Direction, Enigo, Key as EnigoKey,
+    Keyboard, Mouse, Settings,
+};
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
 use sharpray_protocol::{
     DesktopControlInput, GamepadRumble, GamepadState, PointerDatagram, RemoteKey,
@@ -38,7 +41,9 @@ impl DesktopInputInjector {
         let enigo = match Enigo::new(&Settings::default()) {
             Ok(e) => Some(e),
             Err(err) => {
-                warn!("Desktop keyboard/mouse injector unavailable (check Accessibility/input permissions): {err}");
+                warn!(
+                    "Desktop keyboard/mouse injector unavailable (check Accessibility/input permissions): {err}"
+                );
                 None
             }
         };
@@ -242,10 +247,10 @@ impl PhysicalGamepadReader {
                 EventType::ButtonPressed(_, _)
                 | EventType::ButtonReleased(_, _)
                 | EventType::ButtonChanged(_, _, _)
-                | EventType::AxisChanged(_, _, _) => {
-                    if self.active_gamepad.is_none() {
-                        self.active_gamepad = Some(event.id);
-                    }
+                | EventType::AxisChanged(_, _, _)
+                    if self.active_gamepad.is_none() =>
+                {
+                    self.active_gamepad = Some(event.id);
                 }
                 _ => {}
             }
@@ -442,10 +447,10 @@ impl VirtualGamepadManager {
             self.attach_slot(slot);
         }
         self.live_states.insert(slot, state);
-        if let Some(pad) = self.slots.get_mut(&slot) {
-            if let Err(err) = pad.update(&state) {
-                warn!("Virtual gamepad update error on slot {}: {err}", slot + 1);
-            }
+        if let Some(pad) = self.slots.get_mut(&slot)
+            && let Err(err) = pad.update(&state)
+        {
+            warn!("Virtual gamepad update error on slot {}: {err}", slot + 1);
         }
     }
 }
@@ -475,23 +480,91 @@ mod platform {
                 - i32::from(s.is_pressed(buttons::DPAD_UP));
 
             let events = [
-                InputEvent::new(EvType::KEY, Key::BTN_SOUTH.code(), i32::from(s.is_pressed(buttons::SOUTH))),
-                InputEvent::new(EvType::KEY, Key::BTN_EAST.code(), i32::from(s.is_pressed(buttons::EAST))),
-                InputEvent::new(EvType::KEY, Key::BTN_WEST.code(), i32::from(s.is_pressed(buttons::WEST))),
-                InputEvent::new(EvType::KEY, Key::BTN_NORTH.code(), i32::from(s.is_pressed(buttons::NORTH))),
-                InputEvent::new(EvType::KEY, Key::BTN_TL.code(), i32::from(s.is_pressed(buttons::LEFT_BUMPER))),
-                InputEvent::new(EvType::KEY, Key::BTN_TR.code(), i32::from(s.is_pressed(buttons::RIGHT_BUMPER))),
-                InputEvent::new(EvType::KEY, Key::BTN_SELECT.code(), i32::from(s.is_pressed(buttons::SELECT))),
-                InputEvent::new(EvType::KEY, Key::BTN_START.code(), i32::from(s.is_pressed(buttons::START))),
-                InputEvent::new(EvType::KEY, Key::BTN_MODE.code(), i32::from(s.is_pressed(buttons::GUIDE))),
-                InputEvent::new(EvType::KEY, Key::BTN_THUMBL.code(), i32::from(s.is_pressed(buttons::LEFT_THUMB))),
-                InputEvent::new(EvType::KEY, Key::BTN_THUMBR.code(), i32::from(s.is_pressed(buttons::RIGHT_THUMB))),
-                InputEvent::new(EvType::ABSOLUTE, AbsoluteAxisType::ABS_X.0, i32::from(s.left_stick_x)),
-                InputEvent::new(EvType::ABSOLUTE, AbsoluteAxisType::ABS_Y.0, -i32::from(s.left_stick_y)),
-                InputEvent::new(EvType::ABSOLUTE, AbsoluteAxisType::ABS_RX.0, i32::from(s.right_stick_x)),
-                InputEvent::new(EvType::ABSOLUTE, AbsoluteAxisType::ABS_RY.0, -i32::from(s.right_stick_y)),
-                InputEvent::new(EvType::ABSOLUTE, AbsoluteAxisType::ABS_Z.0, i32::from(s.left_trigger)),
-                InputEvent::new(EvType::ABSOLUTE, AbsoluteAxisType::ABS_RZ.0, i32::from(s.right_trigger)),
+                InputEvent::new(
+                    EvType::KEY,
+                    Key::BTN_SOUTH.code(),
+                    i32::from(s.is_pressed(buttons::SOUTH)),
+                ),
+                InputEvent::new(
+                    EvType::KEY,
+                    Key::BTN_EAST.code(),
+                    i32::from(s.is_pressed(buttons::EAST)),
+                ),
+                InputEvent::new(
+                    EvType::KEY,
+                    Key::BTN_WEST.code(),
+                    i32::from(s.is_pressed(buttons::WEST)),
+                ),
+                InputEvent::new(
+                    EvType::KEY,
+                    Key::BTN_NORTH.code(),
+                    i32::from(s.is_pressed(buttons::NORTH)),
+                ),
+                InputEvent::new(
+                    EvType::KEY,
+                    Key::BTN_TL.code(),
+                    i32::from(s.is_pressed(buttons::LEFT_BUMPER)),
+                ),
+                InputEvent::new(
+                    EvType::KEY,
+                    Key::BTN_TR.code(),
+                    i32::from(s.is_pressed(buttons::RIGHT_BUMPER)),
+                ),
+                InputEvent::new(
+                    EvType::KEY,
+                    Key::BTN_SELECT.code(),
+                    i32::from(s.is_pressed(buttons::SELECT)),
+                ),
+                InputEvent::new(
+                    EvType::KEY,
+                    Key::BTN_START.code(),
+                    i32::from(s.is_pressed(buttons::START)),
+                ),
+                InputEvent::new(
+                    EvType::KEY,
+                    Key::BTN_MODE.code(),
+                    i32::from(s.is_pressed(buttons::GUIDE)),
+                ),
+                InputEvent::new(
+                    EvType::KEY,
+                    Key::BTN_THUMBL.code(),
+                    i32::from(s.is_pressed(buttons::LEFT_THUMB)),
+                ),
+                InputEvent::new(
+                    EvType::KEY,
+                    Key::BTN_THUMBR.code(),
+                    i32::from(s.is_pressed(buttons::RIGHT_THUMB)),
+                ),
+                InputEvent::new(
+                    EvType::ABSOLUTE,
+                    AbsoluteAxisType::ABS_X.0,
+                    i32::from(s.left_stick_x),
+                ),
+                InputEvent::new(
+                    EvType::ABSOLUTE,
+                    AbsoluteAxisType::ABS_Y.0,
+                    -i32::from(s.left_stick_y),
+                ),
+                InputEvent::new(
+                    EvType::ABSOLUTE,
+                    AbsoluteAxisType::ABS_RX.0,
+                    i32::from(s.right_stick_x),
+                ),
+                InputEvent::new(
+                    EvType::ABSOLUTE,
+                    AbsoluteAxisType::ABS_RY.0,
+                    -i32::from(s.right_stick_y),
+                ),
+                InputEvent::new(
+                    EvType::ABSOLUTE,
+                    AbsoluteAxisType::ABS_Z.0,
+                    i32::from(s.left_trigger),
+                ),
+                InputEvent::new(
+                    EvType::ABSOLUTE,
+                    AbsoluteAxisType::ABS_RZ.0,
+                    i32::from(s.right_trigger),
+                ),
                 InputEvent::new(EvType::ABSOLUTE, AbsoluteAxisType::ABS_HAT0X.0, hat_x),
                 InputEvent::new(EvType::ABSOLUTE, AbsoluteAxisType::ABS_HAT0Y.0, hat_y),
             ];

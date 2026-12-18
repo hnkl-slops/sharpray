@@ -1,10 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 //! Sharpray native desktop entry point.
-//!
-//! Custom `winit` + `wgpu` low-latency swapchain loop with two-pass rendering:
-//! 1. Direct WGSL YUV420P video frame render pass (`YuvVideoPass`)
-//! 2. `iced_wgpu` + `iced_runtime::UserInterface` UI / translucent HUD overlay pass
 
 mod i18n;
 mod ui;
@@ -18,14 +14,13 @@ use std::time::{Duration, Instant};
 
 use iced_core::keyboard::Modifiers;
 use iced_core::mouse;
-use iced_core::{Color, Point, Size, Theme, clipboard, renderer};
+use iced_core::{Color, Font, Point, Size, Theme, clipboard, renderer};
+use iced_graphics::text::cosmic_text;
 use iced_graphics::{Shell, Viewport};
 use iced_runtime::user_interface::{self, UserInterface};
 use sharpray_capture::{Yuv420pFrame, open_best_capturer};
 use sharpray_codec::{H264StreamEncoder, load_or_download_openh264};
-use sharpray_discovery::{
-    DiscoveryEvent, LanDiscovery, detect_primary_lan_ip, local_machine_name,
-};
+use sharpray_discovery::{DiscoveryEvent, LanDiscovery, detect_primary_lan_ip, local_machine_name};
 use sharpray_input::{DesktopInputInjector, PhysicalGamepadReader, VirtualGamepadManager};
 use sharpray_net::{ClientEvent, ClientSession, ClientTelemetry, HostEvent, HostServer};
 use sharpray_protocol::{
@@ -43,7 +38,66 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key as WinitKey, NamedKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
-use i18n::{Locale, StatusBanner};
+use i18n::{Locale, UiNotice};
+
+type PendingConnectResult = anyhow::Result<(
+    ClientSession,
+    mpsc::UnboundedReceiver<ClientEvent>,
+    watch::Receiver<Option<Arc<Yuv420pFrame>>>,
+)>;
+
+/// Configures `cosmic-text` to use Japanese Han unification (`"ja"` instead of `"ja-JP"`,
+/// avoiding Chinese `PingFang SC` / `Microsoft YaHei` fallback) and selects an authentic
+/// OS-native Japanese sans-serif UI font when available.
+fn configure_native_ui_font() -> Font {
+    const CANDIDATES: &[&str] = &[
+        // macOS
+        "Hiragino Sans",
+        "Hiragino Kaku Gothic ProN",
+        // Windows
+        "Yu Gothic UI",
+        "BIZ UDPGothic",
+        "Meiryo UI",
+        "Yu Gothic",
+        // Linux
+        "Noto Sans CJK JP",
+        "IPAPGothic",
+    ];
+
+    let Ok(mut fs_guard) = iced_graphics::text::font_system().write() else {
+        return Font::DEFAULT;
+    };
+
+    let mut selected: Option<&'static str> = None;
+    for &candidate in CANDIDATES {
+        let exists = fs_guard.raw().db().faces().any(|face| {
+            face.families
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(candidate))
+        });
+        if exists {
+            selected = Some(candidate);
+            break;
+        }
+    }
+
+    // Replace `cosmic-text` FontSystem locale with `"ja"` so CJK fallback uses Japanese glyphs.
+    let placeholder = cosmic_text::FontSystem::new_with_locale_and_db(
+        "ja".to_string(),
+        cosmic_text::fontdb::Database::new(),
+    );
+    let old_fs = std::mem::replace(fs_guard.raw(), placeholder);
+    let (_old_locale, mut db) = old_fs.into_locale_and_db();
+    if let Some(family) = selected {
+        db.set_sans_serif_family(family);
+    }
+    *fs_guard.raw() = cosmic_text::FontSystem::new_with_locale_and_db("ja".to_string(), db);
+
+    match selected {
+        Some(family) => Font::with_name(family),
+        None => Font::DEFAULT,
+    }
+}
 
 fn select_low_latency_present_mode(caps: &wgpu::SurfaceCapabilities) -> wgpu::PresentMode {
     for preferred in [
@@ -75,7 +129,7 @@ struct GpuContext {
 }
 
 impl GpuContext {
-    async fn new(window: Arc<Window>) -> anyhow::Result<Self> {
+    async fn new(window: Arc<Window>, default_font: Font) -> anyhow::Result<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
             ..Default::default()
@@ -138,11 +192,10 @@ impl GpuContext {
             None,
             Shell::headless(),
         );
-        let iced_renderer =
-            iced_wgpu::Renderer::new(engine, iced_core::Font::DEFAULT, iced_core::Pixels(15.0));
+        let iced_renderer = iced_wgpu::Renderer::new(engine, default_font, iced_core::Pixels(14.0));
 
         info!(
-            "Initialized wgpu ({:?}, format={:?}, present_mode={:?}, max_frame_latency=1)",
+            "Initialized wgpu ({:?}, format={:?}, present_mode={:?})",
             adapter.get_info().backend,
             format,
             present_mode
@@ -187,6 +240,7 @@ struct ActiveClientRuntime {
 
 struct SharprayApp {
     rt: tokio::runtime::Runtime,
+    default_font: Font,
     gpu: Option<GpuContext>,
     theme: Theme,
     ui_state: AppUiState,
@@ -204,19 +258,11 @@ struct SharprayApp {
     discovery_rx: mpsc::UnboundedReceiver<DiscoveryEvent>,
     host_runtime: Option<ActiveHostRuntime>,
     client_runtime: Option<ActiveClientRuntime>,
-    pending_connect_rx: Option<
-        mpsc::UnboundedReceiver<
-            anyhow::Result<(
-                ClientSession,
-                mpsc::UnboundedReceiver<ClientEvent>,
-                watch::Receiver<Option<Arc<Yuv420pFrame>>>,
-            )>,
-        >,
-    >,
+    pending_connect_rx: Option<mpsc::UnboundedReceiver<PendingConnectResult>>,
 }
 
 impl SharprayApp {
-    fn new(rt: tokio::runtime::Runtime) -> Self {
+    fn new(rt: tokio::runtime::Runtime, default_font: Font) -> Self {
         let machine_name = local_machine_name();
         let local_ip = detect_primary_lan_ip()
             .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
@@ -237,6 +283,7 @@ impl SharprayApp {
 
         Self {
             rt,
+            default_font,
             gpu: None,
             theme: Theme::TokyoNight,
             ui_state,
@@ -268,37 +315,36 @@ impl SharprayApp {
                     }
                 }
             }
-            Message::ToggleHostAllowMouseKeyboard => {
-                self.ui_state.host_allow_mouse_keyboard = !self.ui_state.host_allow_mouse_keyboard;
-                self.desktop_injector
-                    .set_enabled(self.ui_state.host_allow_mouse_keyboard);
+            Message::SetHostAllowMouseKeyboard(allowed) => {
+                self.ui_state.host_allow_mouse_keyboard = allowed;
+                self.desktop_injector.set_enabled(allowed);
             }
             Message::StartHosting => self.start_hosting(),
             Message::StopHosting => self.stop_hosting(),
             Message::ManualAddressChanged(val) => {
                 self.ui_state.manual_addr_input = val;
+                if matches!(self.ui_state.notice, UiNotice::InvalidAddress) {
+                    self.ui_state.notice = UiNotice::None;
+                }
             }
             Message::ConnectManual => {
                 match self.ui_state.manual_addr_input.trim().parse::<SocketAddr>() {
                     Ok(addr) => self.begin_connect(addr),
-                    Err(err) => {
-                        self.ui_state.status_banner = StatusBanner::InvalidAddress {
-                            input: self.ui_state.manual_addr_input.clone(),
-                            err: err.to_string(),
-                        };
+                    Err(_) => {
+                        self.ui_state.notice = UiNotice::InvalidAddress;
                     }
                 }
             }
             Message::ConnectDiscovered(addr) => self.begin_connect(addr),
-            Message::DisconnectStream => self.disconnect_client(StatusBanner::Disconnected),
+            Message::DisconnectStream => self.disconnect_client(UiNotice::None),
             Message::ToggleOverlayHud => {
                 if let Some(stream) = &mut self.ui_state.active_stream {
                     stream.overlay_visible = !stream.overlay_visible;
                 }
             }
-            Message::ToggleClientSendMouseKeyboard => {
+            Message::SetClientSendMouseKeyboard(enabled) => {
                 if let Some(stream) = &mut self.ui_state.active_stream {
-                    stream.send_mouse_keyboard = !stream.send_mouse_keyboard;
+                    stream.send_mouse_keyboard = enabled;
                 }
             }
         }
@@ -308,12 +354,13 @@ impl SharprayApp {
         if self.host_runtime.is_some() {
             return;
         }
+        self.ui_state.notice = UiNotice::None;
+
         let preset = self.ui_state.capture_preset;
         let (width, height) = preset.dimensions();
         let target_fps = preset.fps();
         let bitrate_kbps = preset.bitrate_kbps();
 
-        // Check/download Cisco OpenH264 v2.6.0 shared library; fall back cleanly to low-res raw stream if offline.
         let h264_ready = load_or_download_openh264().is_ok();
         let cfg = if h264_ready {
             StreamConfig {
@@ -324,7 +371,7 @@ impl SharprayApp {
                 codec: VideoCodec::H264,
             }
         } else {
-            warn!("OpenH264 library unavailable; falling back to 320x180 raw test transport");
+            warn!("OpenH264 library unavailable; falling back to raw test transport");
             StreamConfig {
                 width: 320,
                 height: 180,
@@ -365,12 +412,7 @@ impl SharprayApp {
                 let thread_idr = force_idr_flag.clone();
                 let bcast_server = server.clone();
                 let rt_handle = self.rt.handle().clone();
-
                 let capturer = open_best_capturer(preset);
-                let cap_label = capturer.backend_label();
-                let codec_label = if h264_ready { "H.264" } else { "RawTest" };
-                self.ui_state.host_pipeline_summary =
-                    format!("{cap_label} • {}x{} • {codec_label}", cfg.width, cfg.height);
 
                 std::thread::Builder::new()
                     .name("sharpray-capture-encode".into())
@@ -388,7 +430,6 @@ impl SharprayApp {
 
                 self.ui_state.hosting_addr = Some(bound);
                 self.ui_state.manual_addr_input = format!("127.0.0.1:{}", bound.port());
-                self.ui_state.status_banner = StatusBanner::HostingLive { port: bound.port() };
                 self.host_runtime = Some(ActiveHostRuntime {
                     server,
                     events_rx,
@@ -398,7 +439,7 @@ impl SharprayApp {
             }
             Err(err) => {
                 error!("Failed to start Sharpray host: {err:#}");
-                self.ui_state.status_banner = StatusBanner::HostBindFailed(err.to_string());
+                self.ui_state.notice = UiNotice::Error(err.to_string());
             }
         }
     }
@@ -411,13 +452,10 @@ impl SharprayApp {
         self.discovery.unpublish_host();
         self.ui_state.hosting_addr = None;
         self.ui_state.connected_clients.clear();
-        self.ui_state.host_slot_inputs.clear();
-        self.ui_state.status_banner = StatusBanner::StoppedHosting;
     }
 
     fn begin_connect(&mut self, addr: SocketAddr) {
-        self.disconnect_client(StatusBanner::Connecting(addr));
-        self.ui_state.status_banner = StatusBanner::Connecting(addr);
+        self.disconnect_client(UiNotice::Connecting(addr));
         let client_name = self.ui_state.machine_name.clone();
         let (tx, rx) = mpsc::unbounded_channel();
         self.pending_connect_rx = Some(rx);
@@ -428,13 +466,13 @@ impl SharprayApp {
         });
     }
 
-    fn disconnect_client(&mut self, banner: StatusBanner) {
+    fn disconnect_client(&mut self, notice: UiNotice) {
         if let Some(client) = self.client_runtime.take() {
             client.session.disconnect();
         }
         self.pending_connect_rx = None;
         self.ui_state.active_stream = None;
-        self.ui_state.status_banner = banner;
+        self.ui_state.notice = notice;
     }
 
     fn is_cursor_over_hud(&self, pos: Point) -> bool {
@@ -444,11 +482,10 @@ impl SharprayApp {
         if stream.overlay_visible {
             pos.x <= HUD_SAFE_RECT_WIDTH && pos.y <= HUD_SAFE_RECT_HEIGHT
         } else {
-            pos.x <= 140.0 && pos.y <= 52.0
+            pos.x <= 130.0 && pos.y <= 48.0
         }
     }
 
-    /// Forwards mouse/keyboard events to the connected host when client Mouse/Key sharing is enabled.
     fn try_forward_desktop_event(&self, event: &WindowEvent) {
         let (Some(stream), Some(client), Some(gpu)) = (
             &self.ui_state.active_stream,
@@ -478,7 +515,6 @@ impl SharprayApp {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = *state == ElementState::Pressed;
-                // Do not forward presses that land on the top-left HUD bar itself.
                 if pressed
                     && self
                         .cursor_position
@@ -500,7 +536,10 @@ impl SharprayApp {
                     MouseScrollDelta::LineDelta(x, y) => ((*x * 15.0) as i16, (*y * 15.0) as i16),
                     MouseScrollDelta::PixelDelta(pos) => {
                         let l = pos.to_logical::<f32>(gpu.window.scale_factor());
-                        (l.x.clamp(-1000.0, 1000.0) as i16, l.y.clamp(-1000.0, 1000.0) as i16)
+                        (
+                            l.x.clamp(-1000.0, 1000.0) as i16,
+                            l.y.clamp(-1000.0, 1000.0) as i16,
+                        )
                     }
                 };
                 if dx != 0 || dy != 0 {
@@ -535,12 +574,10 @@ impl SharprayApp {
             self.ui_state.local_controller_name = controller_name;
             dirty = true;
         }
-        if let Some(state) = self.gamepad_reader.poll() {
-            self.ui_state.local_gamepad_state = state;
-            if let Some(client) = &self.client_runtime {
-                client.session.send_gamepad_state(state);
-            }
-            dirty = true;
+        if let Some(state) = self.gamepad_reader.poll()
+            && let Some(client) = &self.client_runtime
+        {
+            client.session.send_gamepad_state(state);
         }
 
         // 2. Poll mDNS discovery updates.
@@ -560,28 +597,28 @@ impl SharprayApp {
         }
 
         // 3. Poll pending async connection result.
-        if let Some(rx) = &mut self.pending_connect_rx {
-            if let Ok(result) = rx.try_recv() {
-                self.pending_connect_rx = None;
-                match result {
-                    Ok((session, events_rx, frame_rx)) => {
-                        self.client_runtime = Some(ActiveClientRuntime {
-                            session,
-                            events_rx,
-                            frame_rx,
-                        });
-                        dirty = true;
-                    }
-                    Err(err) => {
-                        self.ui_state.status_banner =
-                            StatusBanner::ConnectionFailed(err.to_string());
-                        dirty = true;
-                    }
+        if let Some(rx) = &mut self.pending_connect_rx
+            && let Ok(result) = rx.try_recv()
+        {
+            self.pending_connect_rx = None;
+            match result {
+                Ok((session, events_rx, frame_rx)) => {
+                    self.ui_state.notice = UiNotice::None;
+                    self.client_runtime = Some(ActiveClientRuntime {
+                        session,
+                        events_rx,
+                        frame_rx,
+                    });
+                    dirty = true;
+                }
+                Err(err) => {
+                    self.ui_state.notice = UiNotice::Error(err.to_string());
+                    dirty = true;
                 }
             }
         }
 
-        // 4. Poll active Host events (client joins, gamepad datagrams, mouse/keyboard forwarding, IDR requests).
+        // 4. Poll active Host events.
         if let Some(host) = &mut self.host_runtime {
             while let Ok(ev) = host.events_rx.try_recv() {
                 match ev {
@@ -592,10 +629,6 @@ impl SharprayApp {
                             self.ui_state.virtual_pad_backend =
                                 self.virtual_pad_mgr.backend().clone();
                         }
-                        self.ui_state.status_banner = StatusBanner::ClientJoined {
-                            name: info.name.clone(),
-                            addr: info.addr,
-                        };
                         self.ui_state.connected_clients.insert(info.peer_id, info);
                         dirty = true;
                     }
@@ -606,7 +639,6 @@ impl SharprayApp {
                         self.ui_state.connected_clients.remove(&peer_id);
                         if let Some(slot) = player_slot {
                             self.virtual_pad_mgr.detach_slot(slot);
-                            self.ui_state.host_slot_inputs.remove(&slot);
                         }
                         dirty = true;
                     }
@@ -615,8 +647,6 @@ impl SharprayApp {
                     } => {
                         if let Some(slot) = player_slot {
                             self.virtual_pad_mgr.apply_input(slot, state);
-                            self.ui_state.host_slot_inputs.insert(slot, state);
-                            dirty = true;
                         }
                     }
                     HostEvent::PointerInput { event, .. } => {
@@ -632,25 +662,22 @@ impl SharprayApp {
             }
         }
 
-        // 5. Poll active Client events & latest decoded video frame watch channel.
-        let mut disconnect_reason = None;
+        // 5. Poll active Client events & latest decoded video frame.
+        let mut should_leave = false;
         if let Some(client) = &mut self.client_runtime {
             while let Ok(ev) = client.events_rx.try_recv() {
                 match ev {
                     ClientEvent::Connected {
                         host_name,
-                        host_os,
                         capabilities,
                         assigned_player_slot,
                         ..
                     } => {
                         self.ui_state.active_stream = Some(ActiveStreamInfo {
                             host_name,
-                            host_os,
-                            host_virtual_pad: capabilities.virtual_gamepad,
                             assigned_player_slot,
                             telemetry: ClientTelemetry::default(),
-                            overlay_visible: true,
+                            overlay_visible: false,
                             send_mouse_keyboard: capabilities.mouse_keyboard,
                         });
                         client
@@ -664,28 +691,30 @@ impl SharprayApp {
                     ClientEvent::Telemetry(t) => {
                         if let Some(stream) = &mut self.ui_state.active_stream {
                             stream.telemetry = t;
-                            dirty = true;
+                            if stream.overlay_visible {
+                                dirty = true;
+                            }
                         }
                     }
-                    ClientEvent::Disconnected(reason) => {
-                        disconnect_reason = Some(reason);
+                    ClientEvent::Disconnected(_) => {
+                        should_leave = true;
                     }
                 }
             }
 
-            if client.frame_rx.has_changed().unwrap_or(false) {
-                if let (Some(gpu), Some(frame)) =
-                    (self.gpu.as_mut(), client.frame_rx.borrow_and_update().clone())
-                {
-                    gpu.video_pass
-                        .upload_frame(&gpu.device, &gpu.queue, &frame);
-                    dirty = true;
-                }
+            if client.frame_rx.has_changed().unwrap_or(false)
+                && let (Some(gpu), Some(frame)) = (
+                    self.gpu.as_mut(),
+                    client.frame_rx.borrow_and_update().clone(),
+                )
+            {
+                gpu.video_pass.upload_frame(&gpu.device, &gpu.queue, &frame);
+                dirty = true;
             }
         }
 
-        if let Some(reason) = disconnect_reason {
-            self.disconnect_client(StatusBanner::StreamEnded(reason));
+        if should_leave {
+            self.disconnect_client(UiNotice::None);
             dirty = true;
         }
 
@@ -747,7 +776,6 @@ impl SharprayApp {
         self.pending_iced_events.clear();
 
         if self.ui_state.active_stream.is_some() {
-            // Pass 1: Direct WGSL YUV420P video frame render to swapchain.
             gpu.video_pass.draw(
                 &gpu.device,
                 &gpu.queue,
@@ -755,12 +783,11 @@ impl SharprayApp {
                 gpu.surface_config.width,
                 gpu.surface_config.height,
             );
-            // Pass 2: Composite `iced_wgpu` translucent HUD overlay with `clear_color = None`.
             gpu.iced_renderer
                 .present(None, gpu.surface_config.format, &view, &gpu.viewport);
         } else {
             gpu.iced_renderer.present(
-                Some(Color::from_rgb(0.045, 0.055, 0.085)),
+                Some(Color::from_rgb(0.067, 0.075, 0.094)),
                 gpu.surface_config.format,
                 &view,
                 &gpu.viewport,
@@ -877,16 +904,17 @@ impl ApplicationHandler for SharprayApp {
         }
         let attrs = WindowAttributes::default()
             .with_title("Sharpray")
-            .with_inner_size(LogicalSize::new(1140.0, 700.0))
-            .with_min_inner_size(LogicalSize::new(860.0, 540.0));
+            .with_inner_size(LogicalSize::new(980.0, 600.0))
+            .with_min_inner_size(LogicalSize::new(780.0, 500.0));
 
         match event_loop.create_window(attrs) {
             Ok(win) => {
                 let win = Arc::new(win);
-                match self.rt.block_on(GpuContext::new(win.clone())) {
+                match self
+                    .rt
+                    .block_on(GpuContext::new(win.clone(), self.default_font))
+                {
                     Ok(ctx) => {
-                        self.ui_state.present_mode_label =
-                            format!("{:?}", ctx.surface_config.present_mode);
                         self.gpu = Some(ctx);
                         win.request_redraw();
                     }
@@ -911,7 +939,7 @@ impl ApplicationHandler for SharprayApp {
     ) {
         match &event {
             WindowEvent::CloseRequested => {
-                self.disconnect_client(StatusBanner::Disconnected);
+                self.disconnect_client(UiNotice::None);
                 self.stop_hosting();
                 event_loop.exit();
                 return;
@@ -950,7 +978,10 @@ impl ApplicationHandler for SharprayApp {
                     return;
                 }
                 if key_ev.logical_key == WinitKey::Named(NamedKey::F9) {
-                    self.handle_message(Message::ToggleClientSendMouseKeyboard);
+                    if let Some(stream) = &self.ui_state.active_stream {
+                        let next = !stream.send_mouse_keyboard;
+                        self.handle_message(Message::SetClientSendMouseKeyboard(next));
+                    }
                     if let Some(gpu) = &self.gpu {
                         gpu.window.request_redraw();
                     }
@@ -964,27 +995,23 @@ impl ApplicationHandler for SharprayApp {
             _ => {}
         }
 
-        // Forward mouse & keyboard input to the remote host when streaming with Mouse/Key enabled.
         self.try_forward_desktop_event(&event);
 
-        if let Some(gpu) = &self.gpu {
-            if let Some(iced_ev) = winit_iced::convert_window_event(
-                &event,
-                gpu.window.scale_factor(),
-                self.modifiers,
-            ) {
-                self.pending_iced_events.push(iced_ev);
-                gpu.window.request_redraw();
-            }
+        if let Some(gpu) = &self.gpu
+            && let Some(iced_ev) =
+                winit_iced::convert_window_event(&event, gpu.window.scale_factor(), self.modifiers)
+        {
+            self.pending_iced_events.push(iced_ev);
+            gpu.window.request_redraw();
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let dirty = self.pump_background();
-        if dirty || !self.pending_iced_events.is_empty() {
-            if let Some(gpu) = &self.gpu {
-                gpu.window.request_redraw();
-            }
+        if (dirty || !self.pending_iced_events.is_empty())
+            && let Some(gpu) = &self.gpu
+        {
+            gpu.window.request_redraw();
         }
 
         let poll_interval = if self.client_runtime.is_some() || self.host_runtime.is_some() {
@@ -1004,13 +1031,15 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    let default_font = configure_native_ui_font();
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)
         .build()?;
 
     let event_loop = EventLoop::new()?;
-    let mut app = SharprayApp::new(rt);
+    let mut app = SharprayApp::new(rt, default_font);
     event_loop.run_app(&mut app)?;
     Ok(())
 }

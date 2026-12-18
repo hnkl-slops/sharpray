@@ -260,10 +260,7 @@ impl HostServer {
     }
 
     pub fn has_connected_peers_blocking(&self) -> bool {
-        self.peers
-            .try_read()
-            .map(|g| !g.is_empty())
-            .unwrap_or(true)
+        self.peers.try_read().map(|g| !g.is_empty()).unwrap_or(true)
     }
 
     pub async fn connected_count(&self) -> usize {
@@ -271,6 +268,7 @@ impl HostServer {
     }
 
     /// Packetizes an encoded H.264 (or test) frame once and fans out QUIC datagrams to all connected clients.
+    #[allow(clippy::too_many_arguments)]
     pub async fn broadcast_video_frame(
         &self,
         frame_id: u64,
@@ -659,16 +657,17 @@ impl ClientSession {
                                 let fps = window_frames as f32 / win_elapsed.as_secs_f32();
                                 window_frames = 0;
                                 window_start = Instant::now();
-                                let rtt_ms =
-                                    rtt_for_dgram.load(Ordering::Relaxed) as f32 / 1000.0;
-                                let _ = dgram_events.send(ClientEvent::Telemetry(ClientTelemetry {
-                                    rtt_ms,
-                                    video_fps: fps,
-                                    host_encode_ms: f32::from(frame.encode_duration_us) / 1000.0,
-                                    client_decode_ms: decode_ms,
-                                    dropped_frames: reassembler.dropped_frames(),
-                                    frames_received,
-                                }));
+                                let rtt_ms = rtt_for_dgram.load(Ordering::Relaxed) as f32 / 1000.0;
+                                let _ =
+                                    dgram_events.send(ClientEvent::Telemetry(ClientTelemetry {
+                                        rtt_ms,
+                                        video_fps: fps,
+                                        host_encode_ms: f32::from(frame.encode_duration_us)
+                                            / 1000.0,
+                                        client_decode_ms: decode_ms,
+                                        dropped_frames: reassembler.dropped_frames(),
+                                        frames_received,
+                                    }));
                             }
                         }
                     }

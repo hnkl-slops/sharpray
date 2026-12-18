@@ -35,15 +35,15 @@ pub fn load_or_download_openh264() -> anyhow::Result<Openh264Library> {
     }
 
     // 2. Adjacent to executable
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join(local_library_filename());
-            if candidate.exists() {
-                if let Ok(lib) = Openh264Library::load(&candidate) {
-                    let _ = LOADED_LIBRARY.set(lib.clone());
-                    return Ok(lib);
-                }
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join(local_library_filename());
+        if candidate.exists()
+            && let Ok(lib) = Openh264Library::load(&candidate)
+        {
+            let _ = LOADED_LIBRARY.set(lib.clone());
+            return Ok(lib);
         }
     }
 

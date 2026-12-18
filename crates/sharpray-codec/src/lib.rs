@@ -32,7 +32,12 @@ pub struct H264StreamEncoder {
 }
 
 impl H264StreamEncoder {
-    pub fn new(width: u32, height: u32, target_fps: u16, bitrate_kbps: u32) -> anyhow::Result<Self> {
+    pub fn new(
+        width: u32,
+        height: u32,
+        target_fps: u16,
+        bitrate_kbps: u32,
+    ) -> anyhow::Result<Self> {
         let lib = load_or_download_openh264()?;
         let w = (width.max(16) & !1) as usize;
         let h = (height.max(16) & !1) as usize;
@@ -140,11 +145,7 @@ impl H264StreamDecoder {
     }
 }
 
-fn decoded_to_yuv420p(
-    frame_id: u64,
-    capture_timestamp_us: u64,
-    d: &DecodedFrame,
-) -> Yuv420pFrame {
+fn decoded_to_yuv420p(frame_id: u64, capture_timestamp_us: u64, d: &DecodedFrame) -> Yuv420pFrame {
     let w = d.width() & !1;
     let h = d.height() & !1;
     let uv_w = w / 2;
@@ -178,6 +179,7 @@ fn decoded_to_yuv420p(
 }
 
 /// Splits an encoded video access unit (or raw test frame) into MTU-safe QUIC datagram fragments.
+#[allow(clippy::too_many_arguments)]
 pub fn packetize_frame(
     frame_id: u64,
     capture_timestamp_us: u64,
@@ -289,17 +291,20 @@ impl VideoReassembler {
 
         let mut gap_detected = false;
 
-        let entry = self.inflight.entry(frag.frame_id).or_insert_with(|| PendingFrame {
-            capture_timestamp_us: frag.capture_timestamp_us,
-            encode_duration_us: frag.encode_duration_us,
-            width: frag.width,
-            height: frag.height,
-            fragment_count: frag.fragment_count,
-            is_keyframe: frag.is_keyframe,
-            codec: frag.codec,
-            fragments: vec![None; usize::from(frag.fragment_count)],
-            received: 0,
-        });
+        let entry = self
+            .inflight
+            .entry(frag.frame_id)
+            .or_insert_with(|| PendingFrame {
+                capture_timestamp_us: frag.capture_timestamp_us,
+                encode_duration_us: frag.encode_duration_us,
+                width: frag.width,
+                height: frag.height,
+                fragment_count: frag.fragment_count,
+                is_keyframe: frag.is_keyframe,
+                codec: frag.codec,
+                fragments: vec![None; usize::from(frag.fragment_count)],
+                received: 0,
+            });
 
         if entry.fragment_count != frag.fragment_count {
             return (None, false);

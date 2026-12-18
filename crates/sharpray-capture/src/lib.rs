@@ -239,7 +239,9 @@ pub fn open_best_capturer(preset: CapturePreset) -> Box<dyn ScreenCapturer> {
         Ok(native) => Box::new(native),
         Err(err) => {
             let (w, h) = preset.dimensions();
-            warn!("Native screen capture unavailable ({err:#}); falling back to synthetic test stream");
+            warn!(
+                "Native screen capture unavailable ({err:#}); falling back to synthetic test stream"
+            );
             Box::new(SyntheticTestCapturer::new(w, h))
         }
     }
@@ -399,7 +401,15 @@ fn xbgr_to_yuv420p(
             true,
         )
     } else {
-        bgra_like_to_yuv420p(frame_id, capture_timestamp_us, raw_width, raw_height, data, 4, true)
+        bgra_like_to_yuv420p(
+            frame_id,
+            capture_timestamp_us,
+            raw_width,
+            raw_height,
+            data,
+            4,
+            true,
+        )
     }
 }
 
@@ -455,8 +465,7 @@ impl ScreenCapturer for SyntheticTestCapturer {
         for uy in 0..uv_h {
             for ux in 0..uv_w {
                 let phase = (self.frame_id as usize * 2) % 255;
-                u_plane[uy * uv_w + ux] =
-                    (90 + ((ux * 110) / uv_w.max(1) + phase / 4) % 120) as u8;
+                u_plane[uy * uv_w + ux] = (90 + ((ux * 110) / uv_w.max(1) + phase / 4) % 120) as u8;
                 v_plane[uy * uv_w + ux] = (85 + ((uy * 120) / uv_h.max(1)) % 130) as u8;
             }
         }
