@@ -44,13 +44,63 @@ use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key as WinitKey, NamedKey};
-use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
+use winit::window::{CursorGrabMode, Icon as WinitIcon, Window, WindowAttributes, WindowId};
 
 use i18n::{Locale, UiNotice};
 
 const LOBBY_DEFAULT_SIZE: LogicalSize<f64> = LogicalSize::new(960.0, 620.0);
 const LOBBY_MIN_SIZE: LogicalSize<f64> = LogicalSize::new(780.0, 500.0);
 const LOBBY_MAX_SIZE: LogicalSize<f64> = LogicalSize::new(1120.0, 720.0);
+const APP_ICON_256_PNG: &[u8] = include_bytes!("../../../assets/icon_256.png");
+#[cfg(target_os = "macos")]
+const APP_ICON_MACOS_ICNS: &[u8] = include_bytes!("../../../macos/AppIcon.icns");
+
+fn load_app_window_icon() -> Option<WinitIcon> {
+    let img = image::load_from_memory(APP_ICON_256_PNG).ok()?.into_rgba8();
+    let (w, h) = img.dimensions();
+    WinitIcon::from_rgba(img.into_raw(), w, h).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_dock_icon() {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use std::ffi::c_void;
+
+    unsafe {
+        let Some(ns_data_cls) = AnyClass::get(c"NSData") else {
+            return;
+        };
+        let Some(ns_image_cls) = AnyClass::get(c"NSImage") else {
+            return;
+        };
+        let Some(ns_app_cls) = AnyClass::get(c"NSApplication") else {
+            return;
+        };
+
+        let data: *mut AnyObject = msg_send![
+            ns_data_cls,
+            dataWithBytes: APP_ICON_MACOS_ICNS.as_ptr().cast::<c_void>(),
+            length: APP_ICON_MACOS_ICNS.len()
+        ];
+        if data.is_null() {
+            return;
+        }
+        let alloc_img: *mut AnyObject = msg_send![ns_image_cls, alloc];
+        if alloc_img.is_null() {
+            return;
+        }
+        let img: *mut AnyObject = msg_send![alloc_img, initWithData: data];
+        if img.is_null() {
+            return;
+        }
+        let app: *mut AnyObject = msg_send![ns_app_cls, sharedApplication];
+        if !app.is_null() {
+            let _: () = msg_send![app, setApplicationIconImage: img];
+        }
+        let _: () = msg_send![img, release];
+    }
+}
 
 #[cfg(target_os = "macos")]
 mod macos_cursor {
@@ -1288,8 +1338,12 @@ impl ApplicationHandler for SharprayApp {
         if self.gpu.is_some() {
             return;
         }
+        #[cfg(target_os = "macos")]
+        set_macos_dock_icon();
+
         let attrs = WindowAttributes::default()
             .with_title("Sharpray")
+            .with_window_icon(load_app_window_icon())
             .with_inner_size(LOBBY_DEFAULT_SIZE)
             .with_min_inner_size(LOBBY_MIN_SIZE)
             .with_max_inner_size(LOBBY_MAX_SIZE);
@@ -1497,5 +1551,15 @@ impl Drop for SharprayApp {
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
         macos_cursor::unlock_and_show(&mut self.macos_cg_cursor_hidden);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_app_window_icon_decodes() {
+        assert!(load_app_window_icon().is_some());
     }
 }

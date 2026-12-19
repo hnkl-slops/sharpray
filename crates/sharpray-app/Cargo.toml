@@ -3,6 +3,7 @@ name = "sharpray-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+build = "build.rs"
 
 [[bin]]
 name = "sharpray"
@@ -16,6 +17,7 @@ iced_graphics.workspace = true
 iced_runtime.workspace = true
 iced_wgpu.workspace = true
 iced_widget.workspace = true
+image.workspace = true
 sharpray-audio.workspace = true
 sharpray-capture.workspace = true
 sharpray-codec.workspace = true
@@ -29,3 +31,9 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 wgpu.workspace = true
 winit.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.4"
+
+[build-dependencies]
+embed-resource = "3.0.12"
