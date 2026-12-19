@@ -1,3 +1,5 @@
+<img src="assets/icon_256.png" alt="Sharpray" width="96" />
+
 # Sharpray
 
 [English](README.md) | [日本語](README.ja.md)
