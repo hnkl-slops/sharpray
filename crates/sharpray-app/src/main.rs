@@ -40,7 +40,7 @@ use ui::{
 };
 use video_pass::YuvVideoPass;
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key as WinitKey, NamedKey};
@@ -51,6 +51,45 @@ use i18n::{Locale, UiNotice};
 const LOBBY_DEFAULT_SIZE: LogicalSize<f64> = LogicalSize::new(960.0, 620.0);
 const LOBBY_MIN_SIZE: LogicalSize<f64> = LogicalSize::new(780.0, 500.0);
 const LOBBY_MAX_SIZE: LogicalSize<f64> = LogicalSize::new(1120.0, 720.0);
+
+#[cfg(target_os = "macos")]
+mod macos_cursor {
+    #[cfg(target_arch = "aarch64")]
+    type BooleanT = u32;
+    #[cfg(not(target_arch = "aarch64"))]
+    type BooleanT = i32;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayHideCursor(display: u32) -> i32;
+        fn CGDisplayShowCursor(display: u32) -> i32;
+        fn CGAssociateMouseAndMouseCursorPosition(connected: BooleanT) -> i32;
+    }
+
+    /// macOS 14+ WindowServer ignores `CGAssociateMouseAndMouseCursorPosition(false)` unless
+    /// the cursor is genuinely hidden via `CGDisplayHideCursor` (`winit`'s `set_cursor_visible(false)`
+    /// only sets a transparent `NSCursor` image, leaving `CGCursorIsVisible() == true`).
+    pub fn hide_and_lock(hidden_flag: &mut bool) {
+        unsafe {
+            if !*hidden_flag {
+                let _ = CGDisplayHideCursor(CGMainDisplayID());
+                *hidden_flag = true;
+            }
+            let _ = CGAssociateMouseAndMouseCursorPosition(0);
+        }
+    }
+
+    pub fn unlock_and_show(hidden_flag: &mut bool) {
+        unsafe {
+            let _ = CGAssociateMouseAndMouseCursorPosition(1);
+            if *hidden_flag {
+                let _ = CGDisplayShowCursor(CGMainDisplayID());
+                *hidden_flag = false;
+            }
+        }
+    }
+}
 
 type PendingConnectResult = anyhow::Result<(
     ClientSession,
@@ -290,6 +329,9 @@ struct SharprayApp {
     // Input & iced state
     window_focused: bool,
     pointer_locked: bool,
+    #[cfg(target_os = "macos")]
+    macos_cg_cursor_hidden: bool,
+    warp_settled_at: Option<Instant>,
     rel_mouse_rem_x: f64,
     rel_mouse_rem_y: f64,
     cursor_position: Option<Point>,
@@ -335,6 +377,9 @@ impl SharprayApp {
             ui_state,
             window_focused: true,
             pointer_locked: false,
+            #[cfg(target_os = "macos")]
+            macos_cg_cursor_hidden: false,
+            warp_settled_at: None,
             rel_mouse_rem_x: 0.0,
             rel_mouse_rem_y: 0.0,
             cursor_position: None,
@@ -680,40 +725,74 @@ impl SharprayApp {
         self.sync_pointer_lock();
     }
 
-    /// Locks & hides the OS cursor whenever the streaming client window is focused,
-    /// Mouse/Keyboard forwarding is enabled, and the `F10` overlay menu is closed.
-    fn sync_pointer_lock(&mut self) {
-        let should_lock = self.window_focused
+    fn should_lock_pointer(&self) -> bool {
+        let focused = self.gpu.as_ref().map_or(self.window_focused, |g| {
+            self.window_focused && g.window.has_focus()
+        });
+        focused
             && self
                 .ui_state
                 .active_stream
                 .as_ref()
-                .is_some_and(|s| s.send_mouse_keyboard && !s.overlay_visible);
+                .is_some_and(|s| s.send_mouse_keyboard && !s.overlay_visible)
+    }
 
-        if should_lock == self.pointer_locked {
+    /// Locks & hides the OS cursor whenever the streaming client window is focused,
+    /// Mouse/Keyboard forwarding is enabled, and the `F10` overlay menu is closed.
+    fn sync_pointer_lock(&mut self) {
+        self.apply_pointer_lock(false);
+    }
+
+    fn apply_pointer_lock(&mut self, force_regrab: bool) {
+        let should_lock = self.should_lock_pointer();
+        if !force_regrab && should_lock == self.pointer_locked {
             return;
         }
 
         let Some(gpu) = &self.gpu else {
+            #[cfg(target_os = "macos")]
+            macos_cursor::unlock_and_show(&mut self.macos_cg_cursor_hidden);
             self.pointer_locked = false;
             return;
         };
 
         if should_lock {
+            let was_locked = self.pointer_locked;
+            // Only warp to window center on initial lock transition (not on in-game clicks,
+            // since `CGWarpMouseCursorPosition` suppresses mouse deltas for 250ms on macOS).
+            if !was_locked {
+                let phys = gpu.window.inner_size();
+                if phys.width >= 4 && phys.height >= 4 {
+                    let center =
+                        PhysicalPosition::new((phys.width / 2) as i32, (phys.height / 2) as i32);
+                    let _ = gpu.window.set_cursor_position(center);
+                }
+            }
+
+            gpu.window.set_cursor_visible(false);
             let grabbed = gpu
                 .window
                 .set_cursor_grab(CursorGrabMode::Locked)
                 .or_else(|_| gpu.window.set_cursor_grab(CursorGrabMode::Confined));
-            if grabbed.is_ok() {
-                gpu.window.set_cursor_visible(false);
+
+            #[cfg(target_os = "macos")]
+            macos_cursor::hide_and_lock(&mut self.macos_cg_cursor_hidden);
+
+            if grabbed.is_ok() || cfg!(target_os = "macos") {
                 self.pointer_locked = true;
-                self.rel_mouse_rem_x = 0.0;
-                self.rel_mouse_rem_y = 0.0;
+                if !was_locked {
+                    self.warp_settled_at = Some(Instant::now() + Duration::from_millis(35));
+                    self.rel_mouse_rem_x = 0.0;
+                    self.rel_mouse_rem_y = 0.0;
+                }
             }
         } else {
+            #[cfg(target_os = "macos")]
+            macos_cursor::unlock_and_show(&mut self.macos_cg_cursor_hidden);
             let _ = gpu.window.set_cursor_grab(CursorGrabMode::None);
             gpu.window.set_cursor_visible(true);
             self.pointer_locked = false;
+            self.warp_settled_at = None;
             self.rel_mouse_rem_x = 0.0;
             self.rel_mouse_rem_y = 0.0;
         }
@@ -812,6 +891,10 @@ impl SharprayApp {
 
     fn pump_background(&mut self) -> bool {
         let mut dirty = false;
+
+        if let Some(gpu) = &self.gpu {
+            self.window_focused = gpu.window.has_focus();
+        }
 
         // 1. Poll physical gamepad at 250Hz.
         let controller_name = self.gamepad_reader.active_controller_name();
@@ -1296,6 +1379,18 @@ impl ApplicationHandler for SharprayApp {
                     return;
                 }
             }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            } => {
+                let over_hud = !self.pointer_locked
+                    && self
+                        .cursor_position
+                        .is_some_and(|pos| self.is_cursor_over_hud(pos));
+                if !over_hud && self.should_lock_pointer() {
+                    self.apply_pointer_lock(true);
+                }
+            }
             WindowEvent::RedrawRequested => {
                 self.render_frame();
                 return;
@@ -1330,6 +1425,16 @@ impl ApplicationHandler for SharprayApp {
         let DeviceEvent::MouseMotion { delta: (dx, dy) } = event else {
             return;
         };
+        if let Some(until) = self.warp_settled_at {
+            if Instant::now() < until && (dx.abs() > 80.0 || dy.abs() > 80.0) {
+                // Ignore the synthetic jump delta generated by `set_cursor_position(center)`.
+                self.warp_settled_at = None;
+                return;
+            }
+            if Instant::now() >= until {
+                self.warp_settled_at = None;
+            }
+        }
         let Some(client) = &self.client_runtime else {
             return;
         };
@@ -1386,4 +1491,11 @@ fn main() -> anyhow::Result<()> {
     let mut app = SharprayApp::new(rt, default_font);
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+impl Drop for SharprayApp {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        macos_cursor::unlock_and_show(&mut self.macos_cg_cursor_hidden);
+    }
 }
