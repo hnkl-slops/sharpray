@@ -38,7 +38,17 @@ impl Default for DesktopInputInjector {
 
 impl DesktopInputInjector {
     pub fn new() -> Self {
-        let enigo = match Enigo::new(&Settings::default()) {
+        // On Windows, `enigo` defaults to converting `Coordinate::Rel` into
+        // `MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE`, which Raw-Input FPS games
+        // (e.g. Counter-Strike 2) ignore for 3D camera look. Setting
+        // `windows_subject_to_mouse_speed_and_acceleration_level: true` emits
+        // genuine relative `MOUSEEVENTF_MOVE` events (`MOUSE_MOVE_RELATIVE`).
+        let settings = Settings {
+            windows_subject_to_mouse_speed_and_acceleration_level: true,
+            windows_dw_extra_info: Some(0),
+            ..Settings::default()
+        };
+        let enigo = match Enigo::new(&settings) {
             Ok(e) => Some(e),
             Err(err) => {
                 warn!(
