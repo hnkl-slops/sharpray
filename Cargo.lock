@@ -2037,6 +2037,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "lucide-icons"
+version = "1.94.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34c6198ef3098e91a81859ff19ec4d2b8c30d0792f0840b83066ce5a60419adf"
+
+[[package]]
 name = "mach2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3555,6 +3561,7 @@ dependencies = [
  "iced_wgpu",
  "iced_widget",
  "image",
+ "lucide-icons",
  "objc2 0.6.5",
  "sharpray-audio",
  "sharpray-capture",

@@ -16,7 +16,7 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+use windows::Win32::Foundation::{HMODULE, HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
@@ -25,6 +25,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -64,7 +65,7 @@ fn query_hwnd_rect(hwnd: HWND) -> Option<TargetScreenRect> {
 }
 
 pub struct WindowsWgcWindowCapturer {
-    hwnd_raw: usize,
+    hwnd_raw: Option<usize>,
     frame_pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     running: Arc<AtomicBool>,
@@ -78,6 +79,22 @@ pub struct WindowsWgcWindowCapturer {
 unsafe impl Send for WindowsWgcWindowCapturer {}
 
 impl WindowsWgcWindowCapturer {
+    pub fn try_new_primary_monitor(
+        preset: CapturePreset,
+        target_rect: SharedTargetRect,
+    ) -> anyhow::Result<Self> {
+        let h_monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        if h_monitor.0.is_null() {
+            anyhow::bail!("primary monitor handle unavailable");
+        }
+        if let Ok(mut g) = target_rect.lock() {
+            *g = None;
+        }
+        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(h_monitor)? };
+        Self::try_new_with_item(preset, item, None, "primary monitor", target_rect)
+    }
+
     pub fn try_new(
         preset: CapturePreset,
         window_id: u32,
@@ -95,6 +112,18 @@ impl WindowsWgcWindowCapturer {
             *g = Some(rect);
         }
 
+        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd)? };
+        Self::try_new_with_item(preset, item, Some(window_id as usize), label, target_rect)
+    }
+
+    fn try_new_with_item(
+        preset: CapturePreset,
+        item: GraphicsCaptureItem,
+        hwnd_raw: Option<usize>,
+        label: &str,
+        target_rect: SharedTargetRect,
+    ) -> anyhow::Result<Self> {
         let mut d3d_device_opt: Option<ID3D11Device> = None;
         let mut d3d_ctx_opt: Option<ID3D11DeviceContext> = None;
         unsafe {
@@ -117,11 +146,9 @@ impl WindowsWgcWindowCapturer {
         let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)? };
         let winrt_d3d_device: IDirect3DDevice = inspectable.cast()?;
 
-        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd)? };
         let initial_size = item.Size()?;
         if initial_size.Width < 2 || initial_size.Height < 2 {
-            anyhow::bail!("window '{label}' is minimized or empty");
+            anyhow::bail!("capture target '{label}' is minimized or empty");
         }
 
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
@@ -300,9 +327,9 @@ impl WindowsWgcWindowCapturer {
         let _ = session.SetMinUpdateInterval(Duration::from_secs_f64(0.5 / f64::from(fps)).into());
         session.StartCapture()?;
 
-        info!("Started Windows WGC window stream ('{label}', id={window_id}, {preset:?})");
+        info!("Started Windows WGC capture stream ('{label}', {preset:?}, cursor=on)");
         Ok(Self {
-            hwnd_raw: window_id as usize,
+            hwnd_raw,
             frame_pool,
             session,
             running,
@@ -314,11 +341,14 @@ impl WindowsWgcWindowCapturer {
     }
 
     fn refresh_bounds(&mut self) {
+        let Some(hwnd_raw) = self.hwnd_raw else {
+            return;
+        };
         if self.last_bounds_poll.elapsed() < Duration::from_millis(250) {
             return;
         }
         self.last_bounds_poll = Instant::now();
-        let hwnd = HWND(self.hwnd_raw as *mut c_void);
+        let hwnd = HWND(hwnd_raw as *mut c_void);
         if let Some(rect) = query_hwnd_rect(hwnd)
             && let Ok(mut g) = self.target_rect.lock()
         {

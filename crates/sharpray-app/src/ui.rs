@@ -8,11 +8,12 @@ use std::net::SocketAddr;
 
 use iced_core::alignment::Horizontal;
 use iced_core::text::Wrapping;
-use iced_core::{Alignment, Background, Border, Color, Element, Length, Theme};
+use iced_core::{Alignment, Background, Border, Color, Element, Font, Length, Padding, Theme};
 use iced_wgpu::Renderer;
 use iced_widget::{
-    button, column, container, row, rule, scrollable, space, text, text_input, toggler,
+    button, column, container, row, rule, scrollable, slider, space, text, text_input, toggler,
 };
+use lucide_icons::Icon as LucideIcon;
 use sharpray_capture::{CapturePreset, CaptureTarget, ShareableWindow};
 use sharpray_discovery::DiscoveredHost;
 use sharpray_input::VirtualPadBackend;
@@ -23,9 +24,15 @@ use crate::i18n::{Locale, UiNotice};
 
 pub type UiElement<'a> = Element<'a, Message, Theme, Renderer>;
 
-/// Top-left safe zone where clicks interact with the overlay bar instead of forwarding to the host.
-pub const HUD_SAFE_RECT_WIDTH: f32 = 980.0;
-pub const HUD_SAFE_RECT_HEIGHT: f32 = 72.0;
+const LUCIDE_FONT: Font = Font::with_name("lucide");
+
+/// Height of the integrated borderless titlebar strip (also used for the streaming HUD).
+pub const TITLEBAR_HEIGHT: f32 = 38.0;
+#[cfg(not(target_os = "macos"))]
+pub const CAPTION_BUTTONS_WIDTH: f32 = 138.0;
+/// Width of the right-aligned interactive HUD controls in the streaming titlebar.
+#[cfg(not(target_os = "macos"))]
+pub const STREAM_HUD_RIGHT_CONTROLS_WIDTH: f32 = 276.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShareSourceMode {
@@ -51,11 +58,17 @@ pub enum Message {
     ToggleOverlayHud,
     SetClientPlayAudio(bool),
     SetClientSendMouseKeyboard(bool),
+    SetMouseSensitivity(f32),
+    #[cfg(not(target_os = "macos"))]
+    WindowMinimize,
+    #[cfg(not(target_os = "macos"))]
+    WindowToggleMaximize,
+    #[cfg(not(target_os = "macos"))]
+    WindowClose,
 }
 
 #[derive(Debug, Clone)]
 pub struct ActiveStreamInfo {
-    pub host_name: String,
     pub assigned_player_slot: Option<u8>,
     pub telemetry: ClientTelemetry,
     pub overlay_visible: bool,
@@ -73,6 +86,8 @@ pub struct AppUiState {
     pub discovered_hosts: BTreeMap<String, DiscoveredHost>,
     pub manual_addr_input: String,
     pub active_stream: Option<ActiveStreamInfo>,
+    pub pointer_locked: bool,
+    pub mouse_sensitivity: f32,
 
     // Local Physical Controller
     pub local_controller_name: Option<String>,
@@ -117,6 +132,8 @@ impl AppUiState {
             discovered_hosts: BTreeMap::new(),
             manual_addr_input: format!("127.0.0.1:{DEFAULT_QUIC_PORT}"),
             active_stream: None,
+            pointer_locked: false,
+            mouse_sensitivity: 1.0,
             local_controller_name: None,
             share_source_mode: ShareSourceMode::FullScreen,
             available_windows: Vec::new(),
@@ -139,27 +156,50 @@ impl AppUiState {
     }
 
     fn view_stream_overlay<'a>(&'a self, stream: &'a ActiveStreamInfo) -> UiElement<'a> {
-        let tr = self.locale;
+        let has_stats = stream.telemetry.frames_received > 0;
+        let fps_label = format!("{:.0}fps", stream.telemetry.video_fps);
+        let rtt_label = format!("{:.0}ms", stream.telemetry.rtt_ms);
 
-        if !stream.overlay_visible {
-            return container(
-                button(text(tr.hud_menu_chip()).size(12).wrapping(Wrapping::None))
-                    .on_press(Message::ToggleOverlayHud)
-                    .padding([5, 10])
-                    .style(ghost_overlay_button),
-            )
-            .padding(12)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into();
+        // While pointer-locked in gameplay, hide the bar chrome/buttons but keep `60fps | 4ms` visible.
+        if self.pointer_locked {
+            if !has_stats {
+                return space().width(Length::Fill).height(Length::Fill).into();
+            }
+
+            let pill = container(stream_stats_row(
+                fps_label,
+                rtt_label,
+                Color::from_rgba(0.92, 0.94, 0.98, 0.85),
+            ))
+            .padding([3, 8])
+            .style(|_theme| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.06, 0.07, 0.10, 0.55))),
+                border: Border {
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            });
+
+            #[cfg(target_os = "macos")]
+            let left_pad = 78.0;
+            #[cfg(not(target_os = "macos"))]
+            let left_pad = 12.0;
+
+            let top_row = row![space::horizontal().width(Length::Fixed(left_pad)), pill]
+                .height(Length::Fixed(TITLEBAR_HEIGHT))
+                .align_y(Alignment::Center);
+
+            return column![top_row, space::vertical()]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
         }
 
+        let tr = self.locale;
         let player_tag = tr.player_number(stream.assigned_player_slot);
-        let mut items = row![
-            text(&stream.host_name)
-                .size(14)
-                .color(TEXT_PRIMARY)
-                .wrapping(Wrapping::None),
+        let mut left_items = row![
             container(
                 text(player_tag)
                     .size(11)
@@ -169,78 +209,117 @@ impl AppUiState {
             .padding([2, 7])
             .style(badge_container_style),
         ]
-        .spacing(12)
+        .spacing(10)
         .align_y(Alignment::Center);
 
-        if stream.telemetry.frames_received > 0 {
-            let stats = format!(
-                "{:.0} fps · {:.0} ms",
-                stream.telemetry.video_fps, stream.telemetry.rtt_ms
-            );
-            items = items.push(
-                text(stats)
-                    .size(12)
-                    .color(TEXT_SECONDARY)
-                    .wrapping(Wrapping::None),
-            );
+        if has_stats {
+            left_items = left_items.push(stream_stats_row(fps_label, rtt_label, TEXT_SECONDARY));
         }
 
-        items = items
-            .push(
-                toggler(stream.play_audio)
-                    .label(tr.hud_audio_label())
-                    .on_toggle(Message::SetClientPlayAudio)
-                    .size(18.0)
-                    .text_size(12.0)
-                    .text_wrapping(Wrapping::None)
-                    .style(switch_toggler_style),
-            )
-            .push(
-                toggler(stream.send_mouse_keyboard)
-                    .label(tr.hud_mouse_key_label())
-                    .on_toggle(Message::SetClientSendMouseKeyboard)
-                    .size(18.0)
-                    .text_size(12.0)
-                    .text_wrapping(Wrapping::None)
-                    .style(switch_toggler_style),
-            )
-            .push(
-                button(
-                    text(tr.hud_close_button())
-                        .size(12)
-                        .wrapping(Wrapping::None),
-                )
-                .on_press(Message::ToggleOverlayHud)
-                .padding([6, 12])
-                .style(secondary_button),
-            )
-            .push(
-                button(
-                    text(tr.hud_leave_button())
-                        .size(12)
-                        .wrapping(Wrapping::None),
-                )
-                .on_press(Message::DisconnectStream)
-                .padding([6, 14])
-                .style(danger_button),
-            );
+        let audio_icon = if stream.play_audio {
+            LucideIcon::Volume2
+        } else {
+            LucideIcon::VolumeX
+        };
+        let audio_btn = button(lucide_icon(
+            audio_icon,
+            14.0,
+            if stream.play_audio {
+                TEXT_PRIMARY
+            } else {
+                TEXT_MUTED
+            },
+        ))
+        .on_press(Message::SetClientPlayAudio(!stream.play_audio))
+        .padding([4, 9])
+        .style(move |t, s| titlebar_toggle_button(t, s, stream.play_audio));
 
-        let bar = container(items)
-            .padding([9, 14])
-            .width(Length::Shrink)
+        let km_icon = if stream.send_mouse_keyboard {
+            LucideIcon::MousePointer2
+        } else {
+            LucideIcon::MousePointerBan
+        };
+        let km_color = if stream.send_mouse_keyboard {
+            TEXT_PRIMARY
+        } else {
+            TEXT_MUTED
+        };
+        let km_btn = button(
+            row![
+                lucide_icon(km_icon, 13.0, km_color),
+                text("F9").size(11).color(km_color).wrapping(Wrapping::None),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .on_press(Message::SetClientSendMouseKeyboard(
+            !stream.send_mouse_keyboard,
+        ))
+        .padding([4, 9])
+        .style(move |t, s| titlebar_toggle_button(t, s, stream.send_mouse_keyboard));
+
+        let sens_ctrl = row![
+            slider(
+                0.2..=3.0,
+                self.mouse_sensitivity,
+                Message::SetMouseSensitivity
+            )
+            .step(0.05_f32)
+            .width(Length::Fixed(78.0)),
+            text(format!("{:.2}x", self.mouse_sensitivity))
+                .size(11)
+                .color(TEXT_SECONDARY)
+                .wrapping(Wrapping::None),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        let leave_btn = button(lucide_icon(LucideIcon::LogOut, 14.0, Color::WHITE))
+            .on_press(Message::DisconnectStream)
+            .padding([4, 9])
+            .style(danger_button);
+
+        let right_controls = row![audio_btn, km_btn, sens_ctrl, leave_btn]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+        #[cfg(target_os = "macos")]
+        let bar_row = row![
+            space::horizontal().width(Length::Fixed(78.0)),
+            left_items,
+            space::horizontal(),
+            right_controls,
+            space::horizontal().width(Length::Fixed(10.0)),
+        ]
+        .align_y(Alignment::Center);
+
+        #[cfg(not(target_os = "macos"))]
+        let bar_row = row![
+            space::horizontal().width(Length::Fixed(12.0)),
+            left_items,
+            space::horizontal(),
+            right_controls,
+            space::horizontal().width(Length::Fixed(8.0)),
+            window_caption_controls(),
+        ]
+        .align_y(Alignment::Center);
+
+        let titlebar = container(bar_row)
+            .width(Length::Fill)
+            .height(Length::Fixed(TITLEBAR_HEIGHT))
+            .align_y(iced_core::alignment::Vertical::Center)
             .style(|_theme| container::Style {
-                background: Some(Background::Color(Color::from_rgba(0.08, 0.09, 0.12, 0.90))),
+                background: Some(Background::Color(Color::from_rgba(0.06, 0.07, 0.10, 0.84))),
                 border: Border {
-                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
-                    width: 1.0,
-                    radius: 10.0.into(),
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                    width: 0.0,
+                    radius: 0.0.into(),
                 },
                 text_color: Some(TEXT_PRIMARY),
                 ..Default::default()
             });
 
-        container(bar)
-            .padding(14)
+        column![titlebar, space::vertical()]
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -364,9 +443,14 @@ impl AppUiState {
         if self.share_source_mode == ShareSourceMode::Window {
             target_header = target_header.push(
                 button(
-                    text(tr.refresh_windows_button())
-                        .size(12)
-                        .wrapping(Wrapping::None),
+                    row![
+                        lucide_icon(LucideIcon::RefreshCw, 12.0, TEXT_SECONDARY),
+                        text(tr.refresh_windows_button())
+                            .size(12)
+                            .wrapping(Wrapping::None),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
                 )
                 .on_press(Message::RefreshWindows)
                 .padding([6, 10])
@@ -576,24 +660,57 @@ impl AppUiState {
             };
             text(notice_msg).size(12).color(col).into()
         } else {
-            text(tr.controller_status(self.local_controller_name.as_deref()))
-                .size(12)
-                .color(pad_color)
-                .into()
+            row![
+                lucide_icon(LucideIcon::Gamepad2, 14.0, pad_color),
+                text(tr.controller_status(self.local_controller_name.as_deref()))
+                    .size(12)
+                    .color(pad_color),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
         };
+
+        let sens_setting = row![
+            lucide_icon(LucideIcon::MousePointer2, 12.0, TEXT_SECONDARY),
+            text(tr.mouse_sensitivity_label())
+                .size(12)
+                .color(TEXT_SECONDARY)
+                .wrapping(Wrapping::None),
+            slider(
+                0.2..=3.0,
+                self.mouse_sensitivity,
+                Message::SetMouseSensitivity
+            )
+            .step(0.05_f32)
+            .width(Length::Fixed(96.0)),
+            text(format!("{:.2}x", self.mouse_sensitivity))
+                .size(12)
+                .color(TEXT_PRIMARY)
+                .wrapping(Wrapping::None),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
 
         let bottom_bar = row![
             status_item,
             space::horizontal(),
+            sens_setting,
             button(
-                text(tr.switch_language_label())
-                    .size(12)
-                    .wrapping(Wrapping::None),
+                row![
+                    lucide_icon(LucideIcon::Globe, 12.0, TEXT_SECONDARY),
+                    text(tr.switch_language_label())
+                        .size(12)
+                        .wrapping(Wrapping::None),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
             )
             .on_press(Message::ToggleLanguage)
             .padding([4, 10])
             .style(ghost_button),
         ]
+        .spacing(14)
         .align_y(Alignment::Center);
 
         let root_col = column![
@@ -602,8 +719,41 @@ impl AppUiState {
         ]
         .spacing(12);
 
-        container(root_col)
-            .padding([18, 22])
+        let title_label = container(
+            text("Sharpray")
+                .size(13)
+                .color(TEXT_SECONDARY)
+                .wrapping(Wrapping::None),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(TITLEBAR_HEIGHT))
+        .align_x(Horizontal::Center)
+        .align_y(iced_core::alignment::Vertical::Center);
+
+        let body = container(root_col)
+            .padding(Padding {
+                top: 4.0,
+                right: 22.0,
+                bottom: 18.0,
+                left: 22.0,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        #[cfg(target_os = "macos")]
+        let top_strip: UiElement<'_> = title_label.into();
+
+        #[cfg(not(target_os = "macos"))]
+        let top_strip: UiElement<'_> = row![
+            space::horizontal().width(Length::Fixed(CAPTION_BUTTONS_WIDTH)),
+            title_label,
+            window_caption_controls(),
+        ]
+        .height(Length::Fixed(TITLEBAR_HEIGHT))
+        .align_y(Alignment::Center)
+        .into();
+
+        column![top_strip, body]
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -819,18 +969,53 @@ fn ghost_button(_theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-fn ghost_overlay_button(_theme: &Theme, status: button::Status) -> button::Style {
-    let alpha = match status {
-        button::Status::Hovered => 0.85,
-        _ => 0.55,
+fn stream_stats_row<'a>(fps: String, rtt: String, color: Color) -> UiElement<'a> {
+    let sep = container(rule::vertical(1).style(|_theme| rule::Style {
+        color: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+        radius: 0.0.into(),
+        fill_mode: rule::FillMode::Full,
+        snap: true,
+    }))
+    .height(Length::Fixed(11.0));
+
+    row![
+        text(fps).size(12).color(color).wrapping(Wrapping::None),
+        sep,
+        text(rtt).size(12).color(color).wrapping(Wrapping::None),
+    ]
+    .spacing(7)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn lucide_icon<'a>(icon: LucideIcon, size: f32, color: Color) -> UiElement<'a> {
+    text(char::from(icon).to_string())
+        .font(LUCIDE_FONT)
+        .size(size)
+        .color(color)
+        .wrapping(Wrapping::None)
+        .into()
+}
+
+fn titlebar_toggle_button(_theme: &Theme, status: button::Status, active: bool) -> button::Style {
+    let bg = match (active, status) {
+        (true, button::Status::Hovered) => Color::from_rgba(0.30, 0.56, 0.98, 0.32),
+        (true, _) => Color::from_rgba(0.25, 0.52, 0.96, 0.22),
+        (false, button::Status::Hovered) => Color::from_rgba(1.0, 1.0, 1.0, 0.12),
+        (false, _) => Color::from_rgba(1.0, 1.0, 1.0, 0.06),
+    };
+    let border_color = if active {
+        Color::from_rgba(0.35, 0.62, 1.0, 0.45)
+    } else {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.12)
     };
     button::Style {
-        background: Some(Background::Color(Color::from_rgba(0.08, 0.09, 0.12, alpha))),
-        text_color: TEXT_PRIMARY,
+        background: Some(Background::Color(bg)),
+        text_color: if active { TEXT_PRIMARY } else { TEXT_MUTED },
         border: Border {
-            color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+            color: border_color,
             width: 1.0,
-            radius: 7.0.into(),
+            radius: 6.0.into(),
         },
         ..Default::default()
     }
@@ -882,6 +1067,91 @@ fn badge_container_style(_theme: &Theme) -> container::Style {
             width: 1.0,
             radius: 6.0.into(),
         },
+        ..Default::default()
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn window_caption_controls<'a>() -> UiElement<'a> {
+    let min_btn = button(
+        container(
+            text(char::from(LucideIcon::Minus).to_string())
+                .font(LUCIDE_FONT)
+                .size(13.0)
+                .wrapping(Wrapping::None),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Horizontal::Center)
+        .align_y(iced_core::alignment::Vertical::Center),
+    )
+    .on_press(Message::WindowMinimize)
+    .width(Length::Fixed(46.0))
+    .height(Length::Fixed(TITLEBAR_HEIGHT))
+    .padding(0)
+    .style(|t, s| caption_button_style(t, s, false));
+
+    let max_btn = button(
+        container(
+            text(char::from(LucideIcon::Square).to_string())
+                .font(LUCIDE_FONT)
+                .size(11.0)
+                .wrapping(Wrapping::None),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Horizontal::Center)
+        .align_y(iced_core::alignment::Vertical::Center),
+    )
+    .on_press(Message::WindowToggleMaximize)
+    .width(Length::Fixed(46.0))
+    .height(Length::Fixed(TITLEBAR_HEIGHT))
+    .padding(0)
+    .style(|t, s| caption_button_style(t, s, false));
+
+    let close_btn = button(
+        container(
+            text(char::from(LucideIcon::X).to_string())
+                .font(LUCIDE_FONT)
+                .size(14.0)
+                .wrapping(Wrapping::None),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Horizontal::Center)
+        .align_y(iced_core::alignment::Vertical::Center),
+    )
+    .on_press(Message::WindowClose)
+    .width(Length::Fixed(46.0))
+    .height(Length::Fixed(TITLEBAR_HEIGHT))
+    .padding(0)
+    .style(|t, s| caption_button_style(t, s, true));
+
+    row![min_btn, max_btn, close_btn].spacing(0).into()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn caption_button_style(_theme: &Theme, status: button::Status, is_close: bool) -> button::Style {
+    let (bg, fg) = match status {
+        button::Status::Hovered | button::Status::Pressed => {
+            if is_close {
+                (
+                    Some(Background::Color(Color::from_rgb(0.769, 0.169, 0.110))),
+                    Color::WHITE,
+                )
+            } else {
+                (
+                    Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.11))),
+                    TEXT_PRIMARY,
+                )
+            }
+        }
+        _ => (None, TEXT_SECONDARY),
+    };
+    button::Style {
+        background: bg,
+        text_color: fg,
+        border: Border::default(),
         ..Default::default()
     }
 }

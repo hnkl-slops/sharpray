@@ -34,17 +34,20 @@ use sharpray_protocol::{
 };
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
-use ui::{
-    ActiveStreamInfo, AppUiState, HUD_SAFE_RECT_HEIGHT, HUD_SAFE_RECT_WIDTH, Message,
-    ShareSourceMode,
-};
+use ui::{ActiveStreamInfo, AppUiState, Message, ShareSourceMode, TITLEBAR_HEIGHT};
+#[cfg(not(target_os = "macos"))]
+use ui::{CAPTION_BUTTONS_WIDTH, STREAM_HUD_RIGHT_CONTROLS_WIDTH};
 use video_pass::YuvVideoPass;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
+#[cfg(not(target_os = "macos"))]
+use winit::event::MouseButton;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key as WinitKey, NamedKey};
 use winit::window::{CursorGrabMode, Icon as WinitIcon, Window, WindowAttributes, WindowId};
+#[cfg(not(target_os = "macos"))]
+use winit::window::{CursorIcon, ResizeDirection};
 
 use i18n::{Locale, UiNotice};
 
@@ -189,6 +192,7 @@ fn configure_native_ui_font() -> Font {
     );
     let old_fs = std::mem::replace(fs_guard.raw(), placeholder);
     let (_old_locale, mut db) = old_fs.into_locale_and_db();
+    db.load_font_data(lucide_icons::LUCIDE_FONT_BYTES.to_vec());
     if let Some(family) = selected {
         db.set_sans_serif_family(family);
     }
@@ -197,6 +201,37 @@ fn configure_native_ui_font() -> Font {
     match selected {
         Some(family) => Font::with_name(family),
         None => Font::DEFAULT,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resize_direction_at(pos: Point, win_size: Size) -> Option<ResizeDirection> {
+    const BORDER: f32 = 6.0;
+    let left = pos.x <= BORDER;
+    let right = pos.x >= win_size.width - BORDER;
+    let top = pos.y <= BORDER;
+    let bottom = pos.y >= win_size.height - BORDER;
+
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(ResizeDirection::NorthWest),
+        (_, true, true, _) => Some(ResizeDirection::NorthEast),
+        (true, _, _, true) => Some(ResizeDirection::SouthWest),
+        (_, true, _, true) => Some(ResizeDirection::SouthEast),
+        (true, _, _, _) => Some(ResizeDirection::West),
+        (_, true, _, _) => Some(ResizeDirection::East),
+        (_, _, true, _) => Some(ResizeDirection::North),
+        (_, _, _, true) => Some(ResizeDirection::South),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resize_cursor_icon(dir: ResizeDirection) -> CursorIcon {
+    match dir {
+        ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::NwseResize,
+        ResizeDirection::NorthEast | ResizeDirection::SouthWest => CursorIcon::NeswResize,
+        ResizeDirection::West | ResizeDirection::East => CursorIcon::EwResize,
+        ResizeDirection::North | ResizeDirection::South => CursorIcon::NsResize,
     }
 }
 
@@ -377,6 +412,8 @@ struct SharprayApp {
     ui_state: AppUiState,
 
     // Input & iced state
+    #[cfg(not(target_os = "macos"))]
+    exit_requested: bool,
     window_focused: bool,
     pointer_locked: bool,
     #[cfg(target_os = "macos")]
@@ -425,6 +462,8 @@ impl SharprayApp {
             gpu: None,
             theme: Theme::TokyoNight,
             ui_state,
+            #[cfg(not(target_os = "macos"))]
+            exit_requested: false,
             window_focused: true,
             pointer_locked: false,
             #[cfg(target_os = "macos")]
@@ -561,6 +600,27 @@ impl SharprayApp {
                     stream.send_mouse_keyboard = enabled;
                 }
                 self.sync_pointer_lock();
+            }
+            Message::SetMouseSensitivity(val) => {
+                self.ui_state.mouse_sensitivity = val.clamp(0.2, 3.0);
+            }
+            #[cfg(not(target_os = "macos"))]
+            Message::WindowMinimize => {
+                if let Some(gpu) = &self.gpu {
+                    gpu.window.set_minimized(true);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            Message::WindowToggleMaximize => {
+                if let Some(gpu) = &self.gpu {
+                    gpu.window.set_maximized(!gpu.window.is_maximized());
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            Message::WindowClose => {
+                self.disconnect_client(UiNotice::None);
+                self.stop_hosting();
+                self.exit_requested = true;
             }
         }
     }
@@ -830,33 +890,33 @@ impl SharprayApp {
 
             if grabbed.is_ok() || cfg!(target_os = "macos") {
                 self.pointer_locked = true;
+                self.ui_state.pointer_locked = true;
                 if !was_locked {
                     self.warp_settled_at = Some(Instant::now() + Duration::from_millis(35));
                     self.rel_mouse_rem_x = 0.0;
                     self.rel_mouse_rem_y = 0.0;
+                    gpu.window.request_redraw();
                 }
             }
         } else {
+            let was_locked = self.pointer_locked;
             #[cfg(target_os = "macos")]
             macos_cursor::unlock_and_show(&mut self.macos_cg_cursor_hidden);
             let _ = gpu.window.set_cursor_grab(CursorGrabMode::None);
             gpu.window.set_cursor_visible(true);
             self.pointer_locked = false;
+            self.ui_state.pointer_locked = false;
             self.warp_settled_at = None;
             self.rel_mouse_rem_x = 0.0;
             self.rel_mouse_rem_y = 0.0;
+            if was_locked {
+                gpu.window.request_redraw();
+            }
         }
     }
 
     fn is_cursor_over_hud(&self, pos: Point) -> bool {
-        let Some(stream) = &self.ui_state.active_stream else {
-            return false;
-        };
-        if stream.overlay_visible {
-            pos.x <= HUD_SAFE_RECT_WIDTH && pos.y <= HUD_SAFE_RECT_HEIGHT
-        } else {
-            pos.x <= 130.0 && pos.y <= 48.0
-        }
+        self.ui_state.active_stream.is_some() && !self.pointer_locked && pos.y <= TITLEBAR_HEIGHT
     }
 
     fn try_forward_desktop_event(&self, event: &WindowEvent) {
@@ -1053,13 +1113,11 @@ impl SharprayApp {
             while let Ok(ev) = client.events_rx.try_recv() {
                 match ev {
                     ClientEvent::Connected {
-                        host_name,
                         capabilities,
                         assigned_player_slot,
                         ..
                     } => {
                         self.ui_state.active_stream = Some(ActiveStreamInfo {
-                            host_name,
                             assigned_player_slot,
                             telemetry: ClientTelemetry::default(),
                             overlay_visible: false,
@@ -1078,9 +1136,7 @@ impl SharprayApp {
                     ClientEvent::Telemetry(t) => {
                         if let Some(stream) = &mut self.ui_state.active_stream {
                             stream.telemetry = t;
-                            if stream.overlay_visible {
-                                dirty = true;
-                            }
+                            dirty = true;
                         }
                     }
                     ClientEvent::Disconnected(_) => {
@@ -1341,12 +1397,36 @@ impl ApplicationHandler for SharprayApp {
         #[cfg(target_os = "macos")]
         set_macos_dock_icon();
 
-        let attrs = WindowAttributes::default()
+        #[allow(unused_mut)]
+        let mut attrs = WindowAttributes::default()
             .with_title("Sharpray")
             .with_window_icon(load_app_window_icon())
             .with_inner_size(LOBBY_DEFAULT_SIZE)
             .with_min_inner_size(LOBBY_MIN_SIZE)
             .with_max_inner_size(LOBBY_MAX_SIZE);
+
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attrs = attrs
+                .with_titlebar_transparent(true)
+                .with_title_hidden(true)
+                .with_fullsize_content_view(true);
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+            attrs = attrs
+                .with_decorations(false)
+                .with_undecorated_shadow(true)
+                .with_corner_preference(CornerPreference::Round);
+        }
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            attrs = attrs.with_decorations(false);
+        }
 
         match event_loop.create_window(attrs) {
             Ok(win) => {
@@ -1406,7 +1486,16 @@ impl ApplicationHandler for SharprayApp {
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(gpu) = &self.gpu {
                     let logical = position.to_logical::<f32>(gpu.window.scale_factor());
-                    self.cursor_position = Some(Point::new(logical.x, logical.y));
+                    let pos = Point::new(logical.x, logical.y);
+                    self.cursor_position = Some(pos);
+
+                    #[cfg(not(target_os = "macos"))]
+                    if !self.pointer_locked && !gpu.window.is_maximized() {
+                        let win_size = gpu.viewport.logical_size();
+                        let icon = resize_direction_at(pos, win_size)
+                            .map_or(CursorIcon::Default, resize_cursor_icon);
+                        gpu.window.set_cursor(icon);
+                    }
                 }
             }
             WindowEvent::ModifiersChanged(mods) => {
@@ -1435,14 +1524,48 @@ impl ApplicationHandler for SharprayApp {
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
+                button,
                 ..
             } => {
+                #[cfg(not(target_os = "macos"))]
+                if !self.pointer_locked
+                    && *button == MouseButton::Left
+                    && let (Some(pos), Some(gpu)) = (self.cursor_position, &self.gpu)
+                {
+                    let win_size = gpu.viewport.logical_size();
+                    if !gpu.window.is_maximized()
+                        && let Some(dir) = resize_direction_at(pos, win_size)
+                    {
+                        let _ = gpu.window.drag_resize_window(dir);
+                        return;
+                    }
+                    let right_reserved = if self.ui_state.active_stream.is_some() {
+                        CAPTION_BUTTONS_WIDTH + STREAM_HUD_RIGHT_CONTROLS_WIDTH
+                    } else {
+                        CAPTION_BUTTONS_WIDTH
+                    };
+                    if pos.y <= TITLEBAR_HEIGHT && pos.x < (win_size.width - right_reserved) {
+                        let _ = gpu.window.drag_window();
+                        return;
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                let _ = button;
+
                 let over_hud = !self.pointer_locked
                     && self
                         .cursor_position
                         .is_some_and(|pos| self.is_cursor_over_hud(pos));
-                if !over_hud && self.should_lock_pointer() {
-                    self.apply_pointer_lock(true);
+                if !over_hud {
+                    if let Some(stream) = &mut self.ui_state.active_stream
+                        && stream.overlay_visible
+                        && stream.send_mouse_keyboard
+                    {
+                        stream.overlay_visible = false;
+                    }
+                    if self.should_lock_pointer() {
+                        self.apply_pointer_lock(true);
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -1493,8 +1616,9 @@ impl ApplicationHandler for SharprayApp {
             return;
         };
 
-        let acc_x = self.rel_mouse_rem_x + dx;
-        let acc_y = self.rel_mouse_rem_y + dy;
+        let sens = f64::from(self.ui_state.mouse_sensitivity);
+        let acc_x = self.rel_mouse_rem_x + dx * sens;
+        let acc_y = self.rel_mouse_rem_y + dy * sens;
         let step_x = acc_x.trunc();
         let step_y = acc_y.trunc();
         self.rel_mouse_rem_x = acc_x - step_x;
@@ -1510,6 +1634,11 @@ impl ApplicationHandler for SharprayApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(not(target_os = "macos"))]
+        if self.exit_requested {
+            event_loop.exit();
+            return;
+        }
         let dirty = self.pump_background();
         if (dirty || !self.pending_iced_events.is_empty())
             && let Some(gpu) = &self.gpu

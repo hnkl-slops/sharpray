@@ -55,6 +55,13 @@ impl Locale {
         }
     }
 
+    pub fn mouse_sensitivity_label(self) -> &'static str {
+        match self {
+            Self::Ja => "マウス感度",
+            Self::En => "Sensitivity",
+        }
+    }
+
     pub fn sharing_badge(self) -> &'static str {
         match self {
             Self::Ja => "● 共有中",
@@ -255,41 +262,6 @@ impl Locale {
             (_, Some(s)) => format!("{}P", s + 1),
             (Self::Ja, None) => "観戦".into(),
             (Self::En, None) => "Viewer".into(),
-        }
-    }
-
-    pub fn hud_menu_chip(self) -> &'static str {
-        match self {
-            Self::Ja => "メニュー (F10)",
-            Self::En => "Menu (F10)",
-        }
-    }
-
-    pub fn hud_close_button(self) -> &'static str {
-        match self {
-            Self::Ja => "閉じる",
-            Self::En => "Close",
-        }
-    }
-
-    pub fn hud_leave_button(self) -> &'static str {
-        match self {
-            Self::Ja => "退出",
-            Self::En => "Leave",
-        }
-    }
-
-    pub fn hud_mouse_key_label(self) -> &'static str {
-        match self {
-            Self::Ja => "マウス・キーボード (F9)",
-            Self::En => "Mouse & Keyboard (F9)",
-        }
-    }
-
-    pub fn hud_audio_label(self) -> &'static str {
-        match self {
-            Self::Ja => "音声",
-            Self::En => "Audio",
         }
     }
 

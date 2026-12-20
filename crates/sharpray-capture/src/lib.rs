@@ -435,10 +435,23 @@ pub fn open_capturer_for_target(
         {
             let _ = (&audio_tx, &audio_enabled);
             match tgt {
-                CaptureTarget::PrimaryDisplay => Ok(Box::new(XcapMonitorCapturer::try_new(
-                    preset,
-                    target_rect.clone(),
-                )?)),
+                CaptureTarget::PrimaryDisplay => {
+                    match windows_wgc::WindowsWgcWindowCapturer::try_new_primary_monitor(
+                        preset,
+                        target_rect.clone(),
+                    ) {
+                        Ok(cap) => Ok(Box::new(cap)),
+                        Err(err) => {
+                            warn!(
+                                "Native WGC primary monitor capture unavailable ({err:#}); falling back to xcap"
+                            );
+                            Ok(Box::new(XcapMonitorCapturer::try_new(
+                                preset,
+                                target_rect.clone(),
+                            )?))
+                        }
+                    }
+                }
                 CaptureTarget::Window { id, label } => {
                     Ok(Box::new(windows_wgc::WindowsWgcWindowCapturer::try_new(
                         preset,
