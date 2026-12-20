@@ -286,7 +286,10 @@ impl YuvVideoPass {
             return;
         };
 
-        let write_plane = |tex: &wgpu::Texture, w: u32, h: u32, data: &[u8]| {
+        let upload = |tex: &wgpu::Texture, w: u32, h: u32, data: &[u8]| {
+            if data.len() < (w * h) as usize {
+                return;
+            }
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: tex,
@@ -308,14 +311,14 @@ impl YuvVideoPass {
             );
         };
 
-        write_plane(&planes.y_tex, frame.width, frame.height, &frame.y_plane);
-        write_plane(
+        upload(&planes.y_tex, frame.width, frame.height, &frame.y_plane);
+        upload(
             &planes.u_tex,
             frame.width / 2,
             frame.height / 2,
             &frame.u_plane,
         );
-        write_plane(
+        upload(
             &planes.v_tex,
             frame.width / 2,
             frame.height / 2,

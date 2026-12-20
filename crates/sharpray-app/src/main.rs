@@ -30,11 +30,14 @@ use sharpray_input::{DesktopInputInjector, PhysicalGamepadReader, VirtualGamepad
 use sharpray_net::{ClientEvent, ClientSession, ClientTelemetry, HostEvent, HostServer};
 use sharpray_protocol::{
     AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioPacket, DEFAULT_QUIC_PORT, DesktopControlInput,
-    HostCapabilities, PointerDatagram, StreamConfig, VideoCodec,
+    HostCapabilities, PointerDatagram, RemoteMouseButton, StreamConfig, VideoCodec,
 };
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
-use ui::{ActiveStreamInfo, AppUiState, Message, ShareSourceMode, TITLEBAR_HEIGHT};
+use ui::{
+    ActiveStreamInfo, AppUiState, Message, SETTINGS_POPOVER_HEIGHT, SETTINGS_POPOVER_WIDTH,
+    ShareSourceMode, TITLEBAR_HEIGHT,
+};
 #[cfg(not(target_os = "macos"))]
 use ui::{CAPTION_BUTTONS_WIDTH, STREAM_HUD_RIGHT_CONTROLS_WIDTH};
 use video_pass::YuvVideoPass;
@@ -44,7 +47,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::MouseButton;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key as WinitKey, NamedKey};
+use winit::keyboard::{Key as WinitKey, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{CursorGrabMode, Icon as WinitIcon, Window, WindowAttributes, WindowId};
 #[cfg(not(target_os = "macos"))]
 use winit::window::{CursorIcon, ResizeDirection};
@@ -584,8 +587,14 @@ impl SharprayApp {
             Message::ToggleOverlayHud => {
                 if let Some(stream) = &mut self.ui_state.active_stream {
                     stream.overlay_visible = !stream.overlay_visible;
+                    if !stream.overlay_visible {
+                        self.ui_state.settings_popover_open = false;
+                    }
                 }
                 self.sync_pointer_lock();
+            }
+            Message::ToggleSettingsPopover => {
+                self.ui_state.settings_popover_open = !self.ui_state.settings_popover_open;
             }
             Message::SetClientPlayAudio(play) => {
                 if let Some(stream) = &mut self.ui_state.active_stream {
@@ -603,6 +612,23 @@ impl SharprayApp {
             }
             Message::SetMouseSensitivity(val) => {
                 self.ui_state.mouse_sensitivity = val.clamp(0.2, 3.0);
+            }
+            Message::SetKeyClickMap(enabled) => {
+                self.ui_state.key_click_map = enabled;
+                if !enabled && let Some(client) = &self.client_runtime {
+                    client
+                        .session
+                        .send_desktop_control(DesktopControlInput::MouseButton {
+                            button: RemoteMouseButton::Left,
+                            pressed: false,
+                        });
+                    client
+                        .session
+                        .send_desktop_control(DesktopControlInput::MouseButton {
+                            button: RemoteMouseButton::Right,
+                            pressed: false,
+                        });
+                }
             }
             #[cfg(not(target_os = "macos"))]
             Message::WindowMinimize => {
@@ -828,6 +854,7 @@ impl SharprayApp {
         }
         self.pending_connect_rx = None;
         self.ui_state.active_stream = None;
+        self.ui_state.settings_popover_open = false;
         self.ui_state.notice = notice;
         if was_streaming {
             apply_window_mode(self.gpu.as_ref(), false);
@@ -891,6 +918,7 @@ impl SharprayApp {
             if grabbed.is_ok() || cfg!(target_os = "macos") {
                 self.pointer_locked = true;
                 self.ui_state.pointer_locked = true;
+                self.ui_state.settings_popover_open = false;
                 if !was_locked {
                     self.warp_settled_at = Some(Instant::now() + Duration::from_millis(35));
                     self.rel_mouse_rem_x = 0.0;
@@ -916,7 +944,23 @@ impl SharprayApp {
     }
 
     fn is_cursor_over_hud(&self, pos: Point) -> bool {
-        self.ui_state.active_stream.is_some() && !self.pointer_locked && pos.y <= TITLEBAR_HEIGHT
+        if self.ui_state.active_stream.is_none() || self.pointer_locked {
+            return false;
+        }
+        if pos.y <= TITLEBAR_HEIGHT {
+            return true;
+        }
+        if self.ui_state.settings_popover_open
+            && let Some(gpu) = &self.gpu
+        {
+            let win_w = gpu.viewport.logical_size().width;
+            let left = win_w - SETTINGS_POPOVER_WIDTH - 16.0;
+            let bottom = TITLEBAR_HEIGHT + SETTINGS_POPOVER_HEIGHT + 12.0;
+            if pos.x >= left && pos.y <= bottom {
+                return true;
+            }
+        }
+        false
     }
 
     fn try_forward_desktop_event(&self, event: &WindowEvent) {
@@ -927,7 +971,10 @@ impl SharprayApp {
         ) else {
             return;
         };
-        if !stream.send_mouse_keyboard {
+        if !stream.send_mouse_keyboard
+            || stream.overlay_visible
+            || self.ui_state.settings_popover_open
+        {
             return;
         }
 
@@ -986,12 +1033,35 @@ impl SharprayApp {
                 }
             }
             WindowEvent::KeyboardInput { event: key_ev, .. } if !key_ev.repeat => {
+                let pressed = key_ev.state == ElementState::Pressed;
+                if self.ui_state.key_click_map {
+                    let mapped_btn = match (key_ev.physical_key, &key_ev.logical_key) {
+                        (PhysicalKey::Code(KeyCode::Period), _) => Some(RemoteMouseButton::Left),
+                        (PhysicalKey::Code(KeyCode::Slash), _) => Some(RemoteMouseButton::Right),
+                        (_, WinitKey::Character(s)) if s.as_str() == "." => {
+                            Some(RemoteMouseButton::Left)
+                        }
+                        (_, WinitKey::Character(s)) if s.as_str() == "/" => {
+                            Some(RemoteMouseButton::Right)
+                        }
+                        _ => None,
+                    };
+                    if let Some(button) = mapped_btn {
+                        client
+                            .session
+                            .send_desktop_control(DesktopControlInput::MouseButton {
+                                button,
+                                pressed,
+                            });
+                        return;
+                    }
+                }
                 if let Some(remote_key) = winit_iced::to_remote_key(&key_ev.logical_key) {
                     client
                         .session
                         .send_desktop_control(DesktopControlInput::Key {
                             key: remote_key,
-                            pressed: key_ev.state == ElementState::Pressed,
+                            pressed,
                         });
                 }
             }
@@ -1521,6 +1591,16 @@ impl ApplicationHandler for SharprayApp {
                     }
                     return;
                 }
+                if key_ev.logical_key == WinitKey::Named(NamedKey::F8)
+                    && self.ui_state.active_stream.is_some()
+                {
+                    let next = !self.ui_state.key_click_map;
+                    self.handle_message(Message::SetKeyClickMap(next));
+                    if let Some(gpu) = &self.gpu {
+                        gpu.window.request_redraw();
+                    }
+                    return;
+                }
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -1557,6 +1637,7 @@ impl ApplicationHandler for SharprayApp {
                         .cursor_position
                         .is_some_and(|pos| self.is_cursor_over_hud(pos));
                 if !over_hud {
+                    self.ui_state.settings_popover_open = false;
                     if let Some(stream) = &mut self.ui_state.active_stream
                         && stream.overlay_visible
                         && stream.send_mouse_keyboard

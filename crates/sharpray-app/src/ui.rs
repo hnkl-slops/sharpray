@@ -12,6 +12,7 @@ use iced_core::{Alignment, Background, Border, Color, Element, Font, Length, Pad
 use iced_wgpu::Renderer;
 use iced_widget::{
     button, column, container, row, rule, scrollable, slider, space, text, text_input, toggler,
+    tooltip,
 };
 use lucide_icons::Icon as LucideIcon;
 use sharpray_capture::{CapturePreset, CaptureTarget, ShareableWindow};
@@ -32,7 +33,11 @@ pub const TITLEBAR_HEIGHT: f32 = 38.0;
 pub const CAPTION_BUTTONS_WIDTH: f32 = 138.0;
 /// Width of the right-aligned interactive HUD controls in the streaming titlebar.
 #[cfg(not(target_os = "macos"))]
-pub const STREAM_HUD_RIGHT_CONTROLS_WIDTH: f32 = 276.0;
+pub const STREAM_HUD_RIGHT_CONTROLS_WIDTH: f32 = 192.0;
+pub const SETTINGS_POPOVER_WIDTH: f32 = 256.0;
+pub const SETTINGS_POPOVER_HEIGHT: f32 = 114.0;
+pub const SETTINGS_POPOVER_TOP_GAP: f32 = 8.0;
+pub const SETTINGS_POPOVER_RIGHT_MARGIN: f32 = 12.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShareSourceMode {
@@ -56,9 +61,11 @@ pub enum Message {
     ConnectDiscovered(SocketAddr),
     DisconnectStream,
     ToggleOverlayHud,
+    ToggleSettingsPopover,
     SetClientPlayAudio(bool),
     SetClientSendMouseKeyboard(bool),
     SetMouseSensitivity(f32),
+    SetKeyClickMap(bool),
     #[cfg(not(target_os = "macos"))]
     WindowMinimize,
     #[cfg(not(target_os = "macos"))]
@@ -87,7 +94,9 @@ pub struct AppUiState {
     pub manual_addr_input: String,
     pub active_stream: Option<ActiveStreamInfo>,
     pub pointer_locked: bool,
+    pub settings_popover_open: bool,
     pub mouse_sensitivity: f32,
+    pub key_click_map: bool,
 
     // Local Physical Controller
     pub local_controller_name: Option<String>,
@@ -133,12 +142,14 @@ impl AppUiState {
             manual_addr_input: format!("127.0.0.1:{DEFAULT_QUIC_PORT}"),
             active_stream: None,
             pointer_locked: false,
+            settings_popover_open: false,
             mouse_sensitivity: 1.0,
+            key_click_map: false,
             local_controller_name: None,
             share_source_mode: ShareSourceMode::FullScreen,
             available_windows: Vec::new(),
             capture_target: CaptureTarget::PrimaryDisplay,
-            capture_preset: CapturePreset::Hd720p60,
+            capture_preset: CapturePreset::Fhd1080p60,
             host_share_audio: true,
             host_allow_mouse_keyboard: true,
             hosting_addr: None,
@@ -160,36 +171,53 @@ impl AppUiState {
         let fps_label = format!("{:.0}fps", stream.telemetry.video_fps);
         let rtt_label = format!("{:.0}ms", stream.telemetry.rtt_ms);
 
-        // While pointer-locked in gameplay, hide the bar chrome/buttons but keep `60fps | 4ms` visible.
+        // While pointer-locked in gameplay, hide the bar chrome/buttons but keep `60fps | 4ms`
+        // and a subtle `F10` hint in the top 38px titlebar band.
         if self.pointer_locked {
-            if !has_stats {
-                return space().width(Length::Fill).height(Length::Fill).into();
-            }
-
-            let pill = container(stream_stats_row(
-                fps_label,
-                rtt_label,
-                Color::from_rgba(0.92, 0.94, 0.98, 0.85),
-            ))
-            .padding([3, 8])
-            .style(|_theme| container::Style {
-                background: Some(Background::Color(Color::from_rgba(0.06, 0.07, 0.10, 0.55))),
+            let tr = self.locale;
+            let pill_style = |_theme: &Theme| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.06, 0.07, 0.10, 0.52))),
                 border: Border {
                     color: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
                     width: 1.0,
                     radius: 6.0.into(),
                 },
                 ..Default::default()
-            });
+            };
 
             #[cfg(target_os = "macos")]
             let left_pad = 78.0;
             #[cfg(not(target_os = "macos"))]
             let left_pad = 12.0;
 
-            let top_row = row![space::horizontal().width(Length::Fixed(left_pad)), pill]
+            let mut top_row = row![space::horizontal().width(Length::Fixed(left_pad))]
                 .height(Length::Fixed(TITLEBAR_HEIGHT))
                 .align_y(Alignment::Center);
+
+            if has_stats {
+                let stats_pill = container(stream_stats_row(
+                    fps_label,
+                    rtt_label,
+                    Color::from_rgba(0.92, 0.94, 0.98, 0.85),
+                ))
+                .padding([3, 8])
+                .style(pill_style);
+                top_row = top_row.push(stats_pill);
+            }
+
+            let hint_pill = container(
+                text(tr.pointer_lock_hint())
+                    .size(11)
+                    .color(Color::from_rgba(0.86, 0.89, 0.94, 0.72))
+                    .wrapping(Wrapping::None),
+            )
+            .padding([3, 8])
+            .style(pill_style);
+
+            top_row = top_row
+                .push(space::horizontal())
+                .push(hint_pill)
+                .push(space::horizontal().width(Length::Fixed(12.0)));
 
             return column![top_row, space::vertical()]
                 .width(Length::Fill)
@@ -258,30 +286,32 @@ impl AppUiState {
         .padding([4, 9])
         .style(move |t, s| titlebar_toggle_button(t, s, stream.send_mouse_keyboard));
 
-        let sens_ctrl = row![
-            slider(
-                0.2..=3.0,
-                self.mouse_sensitivity,
-                Message::SetMouseSensitivity
-            )
-            .step(0.05_f32)
-            .width(Length::Fixed(78.0)),
-            text(format!("{:.2}x", self.mouse_sensitivity))
-                .size(11)
-                .color(TEXT_SECONDARY)
-                .wrapping(Wrapping::None),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
+        let settings_btn = button(lucide_icon(
+            LucideIcon::SlidersHorizontal,
+            14.0,
+            if self.settings_popover_open {
+                TEXT_PRIMARY
+            } else {
+                TEXT_SECONDARY
+            },
+        ))
+        .on_press(Message::ToggleSettingsPopover)
+        .padding([4, 9])
+        .style(move |t, s| titlebar_toggle_button(t, s, self.settings_popover_open));
 
         let leave_btn = button(lucide_icon(LucideIcon::LogOut, 14.0, Color::WHITE))
             .on_press(Message::DisconnectStream)
             .padding([4, 9])
             .style(danger_button);
 
-        let right_controls = row![audio_btn, km_btn, sens_ctrl, leave_btn]
-            .spacing(8)
-            .align_y(Alignment::Center);
+        let right_controls = row![
+            titlebar_tooltip(audio_btn, tr.tooltip_audio()),
+            titlebar_tooltip(km_btn, tr.tooltip_mouse_keyboard()),
+            titlebar_tooltip(settings_btn, tr.tooltip_settings()),
+            titlebar_tooltip(leave_btn, tr.tooltip_leave()),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
 
         #[cfg(target_os = "macos")]
         let bar_row = row![
@@ -309,15 +339,88 @@ impl AppUiState {
             .height(Length::Fixed(TITLEBAR_HEIGHT))
             .align_y(iced_core::alignment::Vertical::Center)
             .style(|_theme| container::Style {
-                background: Some(Background::Color(Color::from_rgba(0.06, 0.07, 0.10, 0.84))),
+                background: Some(Background::Color(Color::from_rgba(0.06, 0.07, 0.10, 0.86))),
                 border: Border {
-                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
                     width: 0.0,
                     radius: 0.0.into(),
                 },
                 text_color: Some(TEXT_PRIMARY),
                 ..Default::default()
             });
+
+        if self.settings_popover_open {
+            let mut header_row = row![
+                lucide_icon(LucideIcon::MousePointer2, 12.0, TEXT_SECONDARY),
+                text(tr.mouse_sensitivity_label())
+                    .size(12)
+                    .color(TEXT_SECONDARY)
+                    .wrapping(Wrapping::None),
+                space::horizontal(),
+                text(format!("{:.2}x", self.mouse_sensitivity))
+                    .size(12)
+                    .color(TEXT_PRIMARY)
+                    .wrapping(Wrapping::None),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+
+            if (self.mouse_sensitivity - 1.0).abs() > 0.01 {
+                header_row = header_row.push(
+                    button(lucide_icon(LucideIcon::RotateCcw, 11.0, TEXT_SECONDARY))
+                        .on_press(Message::SetMouseSensitivity(1.0))
+                        .padding([2, 5])
+                        .style(ghost_button),
+                );
+            }
+
+            let popover = container(
+                column![
+                    header_row,
+                    slider(
+                        0.2..=3.0,
+                        self.mouse_sensitivity,
+                        Message::SetMouseSensitivity
+                    )
+                    .step(0.05_f32)
+                    .width(Length::Fill),
+                    rule::horizontal(1),
+                    toggler(self.key_click_map)
+                        .label(tr.key_click_map_label())
+                        .on_toggle(Message::SetKeyClickMap)
+                        .size(18.0)
+                        .text_size(12.0)
+                        .text_wrapping(Wrapping::None)
+                        .style(switch_toggler_style),
+                ]
+                .spacing(10),
+            )
+            .padding([12, 14])
+            .width(Length::Fixed(SETTINGS_POPOVER_WIDTH))
+            .height(Length::Fixed(SETTINGS_POPOVER_HEIGHT))
+            .style(|_theme| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.08, 0.09, 0.13, 0.94))),
+                border: Border {
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+                    width: 1.0,
+                    radius: 10.0.into(),
+                },
+                text_color: Some(TEXT_PRIMARY),
+                ..Default::default()
+            });
+
+            let popover_row = row![space::horizontal(), popover].padding(Padding {
+                top: SETTINGS_POPOVER_TOP_GAP,
+                right: SETTINGS_POPOVER_RIGHT_MARGIN,
+                bottom: 0.0,
+                left: 0.0,
+            });
+
+            return column![titlebar, popover_row, space::vertical()]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
 
         column![titlebar, space::vertical()]
             .width(Length::Fill)
@@ -985,6 +1088,32 @@ fn stream_stats_row<'a>(fps: String, rtt: String, color: Color) -> UiElement<'a>
     ]
     .spacing(7)
     .align_y(Alignment::Center)
+    .into()
+}
+
+fn titlebar_tooltip<'a>(content: impl Into<UiElement<'a>>, label: &'a str) -> UiElement<'a> {
+    tooltip(
+        content,
+        container(
+            text(label)
+                .size(11)
+                .color(TEXT_PRIMARY)
+                .wrapping(Wrapping::None),
+        )
+        .padding([4, 8])
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(Color::from_rgba(0.08, 0.09, 0.13, 0.96))),
+            border: Border {
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..Default::default()
+        }),
+        tooltip::Position::Bottom,
+    )
+    .gap(6.0)
+    .padding(0.0)
     .into()
 }
 

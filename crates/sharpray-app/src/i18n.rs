@@ -62,6 +62,48 @@ impl Locale {
         }
     }
 
+    pub fn key_click_map_label(self) -> &'static str {
+        match self {
+            Self::Ja => ". / でクリック (F8)",
+            Self::En => ". / as click (F8)",
+        }
+    }
+
+    pub fn tooltip_audio(self) -> &'static str {
+        match self {
+            Self::Ja => "音声 ON / OFF",
+            Self::En => "Toggle audio",
+        }
+    }
+
+    pub fn tooltip_mouse_keyboard(self) -> &'static str {
+        match self {
+            Self::Ja => "マウス・キーボード操作 (F9)",
+            Self::En => "Mouse & keyboard (F9)",
+        }
+    }
+
+    pub fn tooltip_settings(self) -> &'static str {
+        match self {
+            Self::Ja => "設定",
+            Self::En => "Settings",
+        }
+    }
+
+    pub fn tooltip_leave(self) -> &'static str {
+        match self {
+            Self::Ja => "退出",
+            Self::En => "Leave",
+        }
+    }
+
+    pub fn pointer_lock_hint(self) -> &'static str {
+        match self {
+            Self::Ja => "F10 でメニュー / ロック解除",
+            Self::En => "F10: Menu / Unlock",
+        }
+    }
+
     pub fn sharing_badge(self) -> &'static str {
         match self {
             Self::Ja => "● 共有中",
