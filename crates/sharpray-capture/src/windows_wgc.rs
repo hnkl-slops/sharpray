@@ -377,9 +377,11 @@ impl ScreenCapturer for WindowsWgcWindowCapturer {
                 Ok(frame)
             }
             Err(RecvTimeoutError::Timeout) => {
-                let hwnd = HWND(self.hwnd_raw as *mut c_void);
-                if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
-                    anyhow::bail!("shared window was closed");
+                if let Some(hwnd_raw) = self.hwnd_raw {
+                    let hwnd = HWND(hwnd_raw as *mut c_void);
+                    if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                        anyhow::bail!("shared window was closed");
+                    }
                 }
                 if let Some(mut cached) = self.last_frame.clone() {
                     cached.capture_timestamp_us = now_micros();
